@@ -4,6 +4,7 @@ import {
   SHOWDOWN_LOSS_SIP_THRESHOLD,
   SMALL_BLIND,
   STARTING_CHIPS,
+  STREETS,
   STREET_LABELS,
   getAvailableActions
 } from './engine.js';
@@ -43,6 +44,43 @@ const ui = {
 const appEl = document.getElementById('app');
 const modalRootEl = document.getElementById('modal-root');
 const toastContainerEl = document.getElementById('toast-container');
+
+// ==================== ICONS ====================
+
+const ICONS = {
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4M20 17v3"/>',
+  undo: '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
+  log: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  chevronUp: '<path d="m18 15-6-6-6 6"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
+  water: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>',
+  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>'
+};
+
+function icon(name, extraClass = '') {
+  const path = ICONS[name] || '';
+  const cls = extraClass ? `icon ${extraClass}` : 'icon';
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+}
+
+function renderBrandChipSvg() {
+  return `<svg class="brand-chip" viewBox="0 0 48 48" aria-hidden="true">
+    <circle cx="24" cy="24" r="22" fill="#d8a34a"/>
+    <circle cx="24" cy="24" r="19" fill="none" stroke="#f3eee2" stroke-width="3" stroke-dasharray="5.2 4.74" stroke-dashoffset="1.2"/>
+    <circle cx="24" cy="24" r="15" fill="#0b1612"/>
+    <circle cx="24" cy="24" r="12.5" fill="none" stroke="#d8a34a" stroke-width="1" opacity="0.55"/>
+    <text x="24" y="29" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f3eee2">20</text>
+  </svg>`;
+}
+
+// ==================== HELPERS ====================
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -118,6 +156,47 @@ function getMe() {
   return ui.room.state.players.find((p) => p.uid === myUid()) || null;
 }
 
+function buildRaisePresets(opts, actor, potTotal) {
+  const min = opts.minRaiseTo;
+  const max = opts.maxRaiseTo;
+  if (min >= max) {
+    return [{ label: 'Ва-банк', value: max }];
+  }
+
+  const baseBet = actor?.roundBet || 0;
+  const halfPot = Math.max(min, Math.min(max, baseBet + Math.ceil(potTotal / 2)));
+  const fullPot = Math.max(min, Math.min(max, baseBet + potTotal));
+
+  const candidates = [
+    { label: 'Мин', value: min },
+    { label: '½ банка', value: halfPot },
+    { label: 'Банк', value: fullPot },
+    { label: 'Ва-банк', value: max }
+  ];
+
+  // Deduplicate by numeric value while keeping Мин first and Ва-банк last
+  const byValue = new Map();
+  for (const item of candidates) {
+    if (!byValue.has(item.value)) {
+      byValue.set(item.value, item);
+    } else if (item.label === 'Ва-банк') {
+      byValue.get(item.value).label = 'Ва-банк';
+    }
+  }
+
+  const list = Array.from(byValue.values()).sort((a, b) => a.value - b.value);
+
+  // If only Мин and Ва-банк remain with room in between, insert a clean midpoint
+  if (list.length === 2 && max - min >= 4) {
+    const mid = Math.round((min + max) / 2);
+    list.splice(1, 0, { label: `${mid}`, value: mid });
+  }
+
+  return list;
+}
+
+// ==================== BACKEND LIFECYCLE ====================
+
 function teardownBackend() {
   if (ui.backend) {
     ui.backend.destroy();
@@ -165,15 +244,21 @@ function createAndWireBackend(mode) {
     ui.room = room;
     ui.roomCode = room.code;
 
-    // Single-phone mode: automatically follow the player whose turn it is
-    if (
-      backend.mode === 'local' &&
-      ui.localAutoFollow &&
-      room.state.phase === 'betting' &&
-      room.state.turnUid &&
-      room.state.turnUid !== backend.getUid()
-    ) {
-      backend.setActiveUid(room.state.turnUid);
+    // Single-phone mode: automatically follow active turn, and hand Showdown to host
+    if (backend.mode === 'local' && ui.localAutoFollow) {
+      if (
+        room.state.phase === 'betting' &&
+        room.state.turnUid &&
+        room.state.turnUid !== backend.getUid()
+      ) {
+        backend.setActiveUid(room.state.turnUid);
+      } else if (
+        room.state.phase === 'showdown' &&
+        room.hostUid &&
+        room.hostUid !== backend.getUid()
+      ) {
+        backend.setActiveUid(room.hostUid);
+      }
     }
 
     // Reset transient UI drawers when phase/hand/turn changes
@@ -355,7 +440,9 @@ async function handleConfirmShowdown() {
 // ==================== RENDERING ====================
 
 function render() {
-  if (!ui.room) {
+  if (!ui.room && ui.roomCode) {
+    renderConnecting();
+  } else if (!ui.room) {
     renderHome();
   } else if (ui.room.state.phase === 'lobby') {
     renderLobby();
@@ -363,6 +450,21 @@ function render() {
     renderTable();
   }
   renderModal();
+}
+
+function renderConnecting() {
+  appEl.innerHTML = `
+    <section class="connecting-view">
+      <span class="spinner spinner-lg" aria-hidden="true"></span>
+      <div class="connecting-code">${escapeHtml(ui.roomCode)}</div>
+      <p class="connecting-text">Подключаемся к столу…</p>
+      <button id="btn-cancel-connect" class="btn btn-sm btn-ghost">Отмена</button>
+    </section>
+  `;
+  document.getElementById('btn-cancel-connect')?.addEventListener('click', () => {
+    teardownBackend();
+    render();
+  });
 }
 
 function canResumeSavedSession(session) {
@@ -381,20 +483,21 @@ function renderHome() {
   appEl.innerHTML = `
     <section class="home-view">
       <header class="brand-header">
-        <div class="chip-emblem" aria-hidden="true">20</div>
+        ${renderBrandChipSvg()}
         <div class="brand-title">
           <h1>Фишки для покера</h1>
-          <p>Карты настоящие — сайт считает фишки и банки</p>
+          <p class="brand-subtitle">Живые карты — фишки и банки в телефоне</p>
+          <p class="brand-specs">${STARTING_CHIPS} фишек · Блайнды ${SMALL_BLIND}/${BIG_BLIND} · Лимит ${ALCOHOL_PORTION_LIMIT}</p>
         </div>
       </header>
 
       ${
         canResume
           ? `
-        <div class="resume-card">
+        <div class="resume-bar">
           <div class="resume-info">
-            <strong>Вернуться за стол <span class="mono">${escapeHtml(session.roomCode)}</span></strong>
-            <span>${session.role === 'host' ? 'Ведущий' : 'Игрок'} • ${escapeHtml(session.playerName || 'Игрок')}</span>
+            <strong>Вернуться в <span class="mono">${escapeHtml(session.roomCode)}</span></strong>
+            <span>${session.role === 'host' ? 'Ведущий' : 'Игрок'} · ${escapeHtml(session.playerName || 'Игрок')}</span>
           </div>
           <button id="btn-resume" class="btn btn-sm btn-primary" ${ui.busy ? 'disabled' : ''}>Войти</button>
         </div>
@@ -402,91 +505,106 @@ function renderHome() {
           : ''
       }
 
-      <div class="surface auth-card">
+      <div class="entry-panel">
         ${
           !isLocal
             ? `
-          <div class="segmented" role="tablist">
-            <button id="tab-join" role="tab" aria-selected="${ui.homeTab === 'join'}" class="${ui.homeTab === 'join' ? 'active' : ''}">
-              Войти по коду
+          <div class="tab-switch" role="tablist">
+            <button id="tab-join" type="button" role="tab" aria-selected="${ui.homeTab === 'join'}" class="${ui.homeTab === 'join' ? 'active' : ''}">
+              Войти
             </button>
-            <button id="tab-create" role="tab" aria-selected="${ui.homeTab === 'create'}" class="${ui.homeTab === 'create' ? 'active' : ''}">
-              Создать комнату
+            <button id="tab-create" type="button" role="tab" aria-selected="${ui.homeTab === 'create'}" class="${ui.homeTab === 'create' ? 'active' : ''}">
+              Создать
             </button>
           </div>
         `
             : ''
         }
 
-        <div class="field">
-          <label for="input-name">${isLocal ? 'Имя ведущего (первый игрок)' : 'Ваше имя за столом'}</label>
-          <input
-            id="input-name"
-            class="input"
-            type="text"
-            maxlength="20"
-            autocomplete="nickname"
-            placeholder="Например, Никита"
-            value="${escapeHtml(ui.playerName)}"
-          />
-        </div>
-
-        ${
-          !isLocal && ui.homeTab === 'join'
-            ? `
+        <form id="home-form" class="entry-form" novalidate>
           <div class="field">
-            <label for="input-code">Код комнаты от ведущего</label>
+            <label for="input-name">${isLocal ? 'Имя ведущего' : 'Имя за столом'}</label>
             <input
-              id="input-code"
-              class="input input-code"
+              id="input-name"
+              class="input"
               type="text"
-              maxlength="6"
-              autocomplete="off"
-              autocapitalize="characters"
-              placeholder="K7M4"
-              value="${escapeHtml(ui.joinCode)}"
+              maxlength="20"
+              autocomplete="nickname"
+              placeholder="Например, Никита"
+              value="${escapeHtml(ui.playerName)}"
             />
           </div>
-          <button id="btn-submit-join" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
-            ${ui.busy ? 'Подключаемся к столу…' : 'Войти за стол'}
-          </button>
-        `
-            : `
-          <button id="btn-submit-create" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
-            ${
-              ui.busy
-                ? 'Открываем стол…'
-                : isLocal
-                  ? 'Открыть стол на этом телефоне'
-                  : 'Создать комнату (ваш телефон держит стол)'
-            }
-          </button>
-        `
-        }
+
+          ${
+            !isLocal && ui.homeTab === 'join'
+              ? `
+            <div class="field">
+              <label for="input-code">Код комнаты</label>
+              <input
+                id="input-code"
+                class="input input-code"
+                type="text"
+                maxlength="6"
+                autocomplete="off"
+                autocapitalize="characters"
+                placeholder="K7M4"
+                value="${escapeHtml(ui.joinCode)}"
+              />
+            </div>
+            <button id="btn-submit-join" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
+              ${ui.busy ? '<span class="spinner" aria-hidden="true"></span>Подключаемся…' : 'Войти за стол'}
+            </button>
+          `
+              : `
+            <button id="btn-submit-create" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
+              ${
+                ui.busy
+                  ? '<span class="spinner" aria-hidden="true"></span>Открываем стол…'
+                  : isLocal
+                    ? 'Открыть стол на этом телефоне'
+                    : 'Создать комнату'
+              }
+            </button>
+          `
+          }
+        </form>
       </div>
 
-      <div class="surface mode-card">
-        <div class="mode-selector" role="radiogroup" aria-label="Режим игры">
-          <button id="mode-p2p" class="mode-option ${!isLocal ? 'active' : ''}" type="button">
-            <strong>У каждого свой телефон</strong>
-            <span>Телефон ведущего держит стол — без регистрации и настроек</span>
-          </button>
-          <button id="mode-local" class="mode-option ${isLocal ? 'active' : ''}" type="button">
-            <strong>Один телефон на столе</strong>
-            <span>Все ходят с одного экрана — работает даже без интернета</span>
-          </button>
-        </div>
+      <div class="mode-selector" role="radiogroup" aria-label="Режим игры">
+        <button id="mode-p2p" class="mode-option ${!isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${!isLocal}">
+          <strong>У каждого свой телефон</strong>
+          <span>Телефон ведущего держит стол — без регистрации и настроек</span>
+        </button>
+        <button id="mode-local" class="mode-option ${isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${isLocal}">
+          <strong>Один телефон на столе</strong>
+          <span>Все ходят с одного экрана — работает даже без интернета</span>
+        </button>
       </div>
 
-      <div class="surface-inset rules-mini">
-        <h2>Правила стола</h2>
-        <ul>
-          <li>Старт: ${STARTING_CHIPS} фишек, блайнды ${SMALL_BLIND} / ${BIG_BLIND}, круги торговли и побочные банки.</li>
-          <li>Фишки кончились — «Выпей одну порцию» (или безалкогольно / пропустить), затем +${STARTING_CHIPS}.</li>
-          <li>${SHOWDOWN_LOSS_SIP_THRESHOLD} проигрыша подряд на вскрытии — «Сделай глоток» (пас не считается, победа обнуляет счёт).</li>
-          <li>После ${ALCOHOL_PORTION_LIMIT} порций (глотки не в счёт) — только вода или случайное задание.</li>
-        </ul>
-      </div>
+      <details class="rules-disclosure">
+        <summary>
+          <span>Правила стола</span>
+          ${icon('chevronDown', 'disclosure-chevron')}
+        </summary>
+        <dl class="rules-grid">
+          <div>
+            <dt>Старт и блайнды</dt>
+            <dd>${STARTING_CHIPS} фишек, блайнды ${SMALL_BLIND}/${BIG_BLIND}, побочные банки.</dd>
+          </div>
+          <div>
+            <dt>Нет фишек</dt>
+            <dd>Порция (или б/а / пропуск), затем +${STARTING_CHIPS}.</dd>
+          </div>
+          <div>
+            <dt>${SHOWDOWN_LOSS_SIP_THRESHOLD} поражения</dt>
+            <dd>На вскрытии подряд — глоток. Пас не считается.</dd>
+          </div>
+          <div>
+            <dt>Лимит ${ALCOHOL_PORTION_LIMIT} порции</dt>
+            <dd>Глотки не в счёт. Дальше — вода или задание.</dd>
+          </div>
+        </dl>
+      </details>
     </section>
   `;
 
@@ -513,44 +631,52 @@ function renderHome() {
     ui.joinCode = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     e.target.value = ui.joinCode;
   });
-  document.getElementById('btn-submit-create')?.addEventListener('click', handleCreateRoom);
-  document.getElementById('btn-submit-join')?.addEventListener('click', () => handleJoinRoom());
+  document.getElementById('home-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!isLocal && ui.homeTab === 'join') handleJoinRoom();
+    else handleCreateRoom();
+  });
   document.getElementById('btn-resume')?.addEventListener('click', handleResumeSession);
 }
 
-function renderTopbar(streetText) {
+function renderTopbar(contextText) {
   const undoCount = ui.room?.history?.length || 0;
   const st = ui.connStatus || {};
   const dotClass =
-    st.state === 'connected' ? 'dot-ok' : st.state === 'reconnecting' || st.state === 'connecting' ? 'dot-warn' : 'dot-off';
+    st.state === 'connected'
+      ? 'dot-ok'
+      : st.state === 'reconnecting' || st.state === 'connecting'
+        ? 'dot-warn'
+        : 'dot-off';
 
   return `
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-room-pill" class="room-pill" title="Код комнаты и QR">
+        <button id="btn-room-pill" class="room-pill" title="Код комнаты и QR" aria-label="Код комнаты ${escapeHtml(ui.room.code)} и QR-код">
           <span class="conn-dot ${dotClass}" aria-hidden="true"></span>
           <span>${escapeHtml(ui.room.code)}</span>
+          ${!isLocalMode() ? icon('qr', 'icon-sm') : ''}
         </button>
-        <span class="street-pill">${escapeHtml(streetText)}</span>
+        <span class="topbar-context">${escapeHtml(contextText)}</span>
         ${
           st.state === 'reconnecting'
-            ? '<span class="reconn-tag">Связь…</span>'
+            ? '<span class="reconn-badge">Связь…</span>'
             : ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0
-              ? `<span class="peers-tag tabular">+${st.peersOnline}</span>`
+              ? `<span class="peers-badge tabular">+${st.peersOnline}</span>`
               : ''
         }
       </div>
       <div class="topbar-actions">
         ${
           isHost() && undoCount > 0
-            ? `<button id="btn-top-undo" class="icon-btn" title="Отменить последний шаг" ${ui.busy ? 'disabled' : ''}>
-                 ↺
-                 <span class="count-dot tabular">${undoCount}</span>
+            ? `<button id="btn-top-undo" class="icon-btn" title="Отменить последний шаг" aria-label="Отменить последний шаг (${undoCount})" ${ui.busy ? 'disabled' : ''}>
+                 ${icon('undo')}
+                 <span class="count-badge tabular">${undoCount}</span>
                </button>`
             : ''
         }
-        <button id="btn-top-log" class="icon-btn" title="История ходов">☰</button>
-        <button id="btn-top-settings" class="icon-btn" title="Настройки стола">⚙</button>
+        <button id="btn-top-log" class="icon-btn" title="История стола" aria-label="История стола">${icon('log')}</button>
+        <button id="btn-top-settings" class="icon-btn" title="Настройки стола" aria-label="Настройки стола">${icon('settings')}</button>
       </div>
     </header>
   `;
@@ -561,15 +687,15 @@ function renderLocalSwitcherBar() {
   const players = ui.room.state.players;
   const activeUid = myUid();
   return `
-    <div class="demo-bar">
-      <div class="demo-bar-top">
-        <span>Один телефон: активный игрок</span>
-        <label>
+    <div class="demo-strip">
+      <div class="demo-strip-head">
+        <span class="demo-label">Один телефон · активный игрок</span>
+        <label class="demo-autofollow">
           <input id="chk-local-autofollow" type="checkbox" ${ui.localAutoFollow ? 'checked' : ''} />
           Авто-ход
         </label>
       </div>
-      <div class="demo-chips-row">
+      <div class="demo-pills">
         ${players
           .map(
             (p) => `
@@ -577,7 +703,7 @@ function renderLocalSwitcherBar() {
             class="demo-player-chip ${p.uid === activeUid ? 'active' : ''}"
             data-local-uid="${escapeHtml(p.uid)}"
           >
-            ${escapeHtml(p.name)}${p.isHost ? ' ★' : ''}
+            ${p.isHost ? '<span class="demo-host-dot" aria-hidden="true"></span>' : ''}${escapeHtml(p.name)}
           </button>
         `
           )
@@ -629,16 +755,22 @@ function renderLobby() {
       ${
         !isLocalMode()
           ? `
-        <div class="surface invite-card">
-          <span class="invite-label">Код комнаты для друзей</span>
+        <div class="invite-hero">
+          <span class="invite-label">Код комнаты</span>
           <div class="invite-code-big">${escapeHtml(ui.room.code)}</div>
           <div class="invite-btns">
-            <button id="btn-copy-link" class="btn btn-sm btn-secondary">Скопировать ссылку</button>
-            <button id="btn-show-qr" class="btn btn-sm btn-secondary">Показать QR-код</button>
+            <button id="btn-copy-link" class="btn btn-sm btn-secondary">
+              ${icon('copy', 'icon-sm')}
+              <span>Ссылка</span>
+            </button>
+            <button id="btn-show-qr" class="btn btn-sm btn-secondary">
+              ${icon('qr', 'icon-sm')}
+              <span>QR-код</span>
+            </button>
           </div>
           ${
             p2pHost
-              ? '<p class="host-keep-tip">Ваш телефон держит этот стол — просто не закрывайте вкладку во время игры.</p>'
+              ? '<p class="host-keep-tip">Ваш телефон держит стол — не закрывайте вкладку во время игры.</p>'
               : ''
           }
         </div>
@@ -646,42 +778,51 @@ function renderLobby() {
           : ''
       }
 
-      <div class="surface lobby-players-card">
-        <div class="section-head">
-          <h2>Игроки за столом (${players.length})</h2>
-          <span>${host ? 'Расставьте по кругу ↑↓' : 'По часовой стрелке'}</span>
+      <div class="roster-panel">
+        <div class="roster-head">
+          <h2>Рассадка · ${players.length}</h2>
+          <span>По часовой стрелке</span>
         </div>
 
         ${players
           .map(
             (p, idx) => `
-          <div class="lobby-seat">
-            <div class="lobby-seat-left">
-              <div class="seat-num tabular">${idx + 1}</div>
-              <div class="seat-name-wrap">
-                <strong>${escapeHtml(p.name)}${p.uid === myUid() ? ' (вы)' : ''}</strong>
-                <small>${p.isHost ? 'Ведущий • ' : ''}${p.chips} фишек</small>
+          <div class="roster-row">
+            <div class="roster-left">
+              <span class="seat-num-mono tabular">${String(idx + 1).padStart(2, '0')}</span>
+              <div class="roster-name-wrap">
+                <div class="roster-name-line">
+                  <strong>${escapeHtml(p.name)}</strong>
+                  ${p.uid === myUid() ? '<span class="seat-me-tag">вы</span>' : ''}
+                </div>
+                ${p.isHost ? '<span class="roster-role">ведущий</span>' : ''}
               </div>
             </div>
             ${
               host
                 ? `
               <div class="seat-controls">
-                <button class="mini-btn" data-move-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Выше">↑</button>
-                <button class="mini-btn" data-move-down="${escapeHtml(p.uid)}" ${idx === players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Ниже">↓</button>
+                <button class="mini-btn" data-move-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Поднять ${escapeHtml(p.name)} выше">${icon('chevronUp', 'icon-sm')}</button>
+                <button class="mini-btn" data-move-down="${escapeHtml(p.uid)}" ${idx === players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Опустить ${escapeHtml(p.name)} ниже">${icon('chevronDown', 'icon-sm')}</button>
                 ${
                   p.uid !== myUid()
-                    ? `<button class="mini-btn danger" data-remove-uid="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''} aria-label="Удалить">×</button>`
-                    : '<span class="mini-btn" aria-hidden="true" style="visibility:hidden">×</span>'
+                    ? `<button class="mini-btn danger" data-remove-uid="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''} aria-label="Удалить ${escapeHtml(p.name)}">${icon('close', 'icon-sm')}</button>`
+                    : '<span class="mini-btn-spacer" aria-hidden="true"></span>'
                 }
               </div>
             `
-                : ''
+                : `<span class="roster-stack-hint tabular">${p.chips}</span>`
             }
           </div>
         `
           )
           .join('')}
+
+        ${
+          !canStart
+            ? `<div class="roster-empty">${host ? 'Нужен ещё минимум один игрок за столом' : 'Ожидаем остальных игроков…'}</div>`
+            : ''
+        }
 
         ${
           isLocalMode()
@@ -695,27 +836,32 @@ function renderLobby() {
               placeholder="Имя друга"
               value="${escapeHtml(ui.localAddName)}"
             />
-            <button id="btn-add-local-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>+ Добавить</button>
+            <button id="btn-add-local-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>
+              ${icon('plus', 'icon-sm')}
+              <span>Добавить</span>
+            </button>
           </div>
         `
             : ''
         }
       </div>
+    </section>
 
+    <footer class="action-dock">
       ${
         host
           ? `
         <button id="btn-start-game" class="btn btn-primary btn-full" ${!canStart || ui.busy ? 'disabled' : ''}>
-          ${canStart ? 'Начать первую раздачу' : 'Ждём ещё хотя бы одного игрока'}
+          ${canStart ? 'Начать раздачу' : 'Нужно минимум 2 игрока'}
         </button>
       `
           : `
-        <div class="surface-inset" style="padding: 14px; text-align: center; color: var(--ink-secondary); font-weight: 700;">
-          Ждём, пока ведущий запустит первую раздачу…
+        <div class="waiting-bar">
+          <span class="waiting-text">Ждём, пока ведущий начнёт раздачу…</span>
         </div>
       `
       }
-    </section>
+    </footer>
   `;
 
   bindTopbarEvents();
@@ -728,7 +874,10 @@ function renderLobby() {
     ui.localAddName = e.target.value;
   });
   document.getElementById('input-local-player')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') handleAddLocalPlayer();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddLocalPlayer();
+    }
   });
   document.getElementById('btn-add-local-player')?.addEventListener('click', () => handleAddLocalPlayer());
   document.getElementById('btn-start-game')?.addEventListener('click', () => {
@@ -752,6 +901,42 @@ function renderLobby() {
   });
 }
 
+function renderStreetRail(state) {
+  if (state.phase === 'showdown') {
+    return `<div class="phase-label-row">Вскрытие карт</div>`;
+  }
+  if (state.phase === 'hand_over') {
+    return `<div class="phase-label-row hand-over">Раздача завершена</div>`;
+  }
+  const activeIdx = STREETS.indexOf(state.street);
+  return `
+    <div class="street-rail" aria-label="Этап торговли">
+      ${STREETS.map((streetKey, idx) => {
+        const cls =
+          idx < activeIdx ? 'is-done' : idx === activeIdx ? 'is-active' : '';
+        return `<span class="street-step ${cls}">${STREET_LABELS[streetKey]}</span>`;
+      }).join('')}
+    </div>
+  `;
+}
+
+function renderStatusText(state, isMyTurn, opts) {
+  if (isMyTurn) {
+    if (opts.canCheck) {
+      return `Твой ход <span class="status-strip-hint">· можно чек</span>`;
+    }
+    if (opts.canCall) {
+      return `Твой ход <span class="status-strip-hint tabular">· колл ${opts.callAmount}</span>`;
+    }
+    return 'Твой ход';
+  }
+  if (state.phase === 'betting') {
+    const turnPlayer = state.players.find((p) => p.uid === state.turnUid);
+    return escapeHtml(turnPlayer ? `Ход: ${turnPlayer.name}` : state.banner || '');
+  }
+  return escapeHtml(state.banner || '');
+}
+
 function renderTable() {
   const state = ui.room.state;
   const uid = myUid();
@@ -759,11 +944,6 @@ function renderTable() {
   const isMyTurn = state.phase === 'betting' && state.turnUid === uid;
   const actingAsProxy = Boolean(host && !isMyTurn && state.phase === 'betting' && ui.hostProxyOpen && state.turnUid);
   const effectiveActorUid = actingAsProxy ? state.turnUid : uid;
-
-  const streetLabel =
-    state.phase === 'hand_over'
-      ? `Раздача #${state.handNumber}`
-      : STREET_LABELS[state.street] || 'Раздача';
 
   const myPenalty = state.pendingPenalties?.[uid] || null;
   const allPenalties = Object.values(state.pendingPenalties || {});
@@ -776,33 +956,26 @@ function renderTable() {
   }
 
   appEl.innerHTML = `
-    ${renderTopbar(streetLabel)}
+    ${renderTopbar(`Раздача #${state.handNumber}`)}
     ${renderLocalSwitcherBar()}
 
     <section class="table-body">
-      <div class="surface pot-hero">
-        <div class="pot-meta">
-          <span>Раздача #${state.handNumber}</span>
-          <span>•</span>
-          <span>Блайнды ${SMALL_BLIND}/${BIG_BLIND}</span>
-          ${state.currentBet > 0 ? `<span>•</span><span>Ставка ${state.currentBet}</span>` : ''}
-        </div>
+      <div class="table-stage">
+        ${renderStreetRail(state)}
 
-        <div class="pot-amount-row">
-          <span class="pot-chip-dot" aria-hidden="true"></span>
+        <div class="pot-display">
+          <span class="pot-label">Банк</span>
           <span class="pot-value tabular">${state.potTotal}</span>
-          <span class="pot-unit">в банке</span>
+          <span class="pot-meta tabular">Блайнды ${SMALL_BLIND}/${BIG_BLIND}${state.currentBet > 0 ? ` · Ставка ${state.currentBet}` : ''}</span>
         </div>
 
         ${
           state.pots.length > 1
             ? `
-          <div class="sidepots-row">
+          <div class="sidepots-strip">
             ${state.pots
               .map(
-                (pot) => `
-              <span class="sidepot-pill tabular">${escapeHtml(pot.label)}: ${pot.amount}</span>
-            `
+                (pot) => `<span class="sidepot-pill tabular">${escapeHtml(pot.label)}: ${pot.amount}</span>`
               )
               .join('')}
           </div>
@@ -810,26 +983,30 @@ function renderTable() {
             : ''
         }
 
-        <div class="turn-banner ${isMyTurn ? 'my-turn' : ''}">
-          ${isMyTurn ? 'Твой ход!' : escapeHtml(state.banner || '')}
+        <div class="status-strip ${isMyTurn ? 'my-turn' : ''}">
+          ${renderStatusText(state, isMyTurn, opts)}
         </div>
       </div>
 
       ${
         myPenalty
           ? `
-        <div class="penalty-alert-bar ${myPenalty.safeMode ? 'safe' : ''}">
-          <div class="penalty-alert-text">
+        <div class="penalty-banner ${myPenalty.safeMode ? 'safe' : ''}">
+          <div class="penalty-banner-text">
             <strong>${escapeHtml(myPenalty.title)}</strong>
-            <span>${myPenalty.rebuyAmount > 0 ? `Нажми, чтобы получить +${myPenalty.rebuyAmount} фишек` : 'Нажми, чтобы открыть карточку'}</span>
+            <span>${myPenalty.rebuyAmount > 0 ? `Подтверди для +${myPenalty.rebuyAmount} фишек` : 'Открой карточку стола'}</span>
           </div>
-          <button id="btn-open-my-penalty" class="btn btn-sm ${myPenalty.safeMode ? 'btn-ice' : 'btn-primary'}">Открыть</button>
+          <button id="btn-open-my-penalty" class="btn btn-sm ${myPenalty.safeMode ? 'btn-safe' : 'btn-primary'}">Открыть</button>
         </div>
       `
           : ''
       }
 
-      <div class="seats-list" aria-label="Игроки за столом">
+      <div class="seats-ledger" aria-label="Игроки за столом">
+        <div class="ledger-head">
+          <span>За столом · ${state.players.length}</span>
+          <span>Фишки</span>
+        </div>
         ${state.players.map((p, idx) => renderPlayerRow(p, idx, state, uid)).join('')}
       </div>
     </section>
@@ -850,61 +1027,64 @@ function renderPlayerRow(p, idx, state, uid) {
   const isSB = p.uid === state.sbUid && state.phase !== 'lobby';
   const isBB = p.uid === state.bbUid && state.phase !== 'lobby';
   const pen = state.pendingPenalties?.[p.uid] || null;
-  const initial = (p.name || '?').slice(0, 1).toUpperCase();
+  const safeReached = (p.alcoholPortions || 0) >= ALCOHOL_PORTION_LIMIT;
 
   const rowClasses = [
-    'player-row',
+    'seat-row',
+    isMe ? 'is-me' : '',
     isTurn ? 'is-turn' : '',
     p.folded && state.phase !== 'hand_over' ? 'is-folded' : '',
-    p.allIn && !p.folded && state.phase !== 'hand_over' ? 'is-allin' : '',
-    isMe ? 'is-me' : ''
+    p.allIn && !p.folded && state.phase !== 'hand_over' ? 'is-allin' : ''
   ]
     .filter(Boolean)
     .join(' ');
 
-  const safeReached = (p.alcoholPortions || 0) >= ALCOHOL_PORTION_LIMIT;
+  const metaParts = [];
+  if (p.roundBet > 0) {
+    metaParts.push(`<span class="bet-badge tabular">Ставка ${p.roundBet}</span>`);
+  }
+  if ((p.alcoholPortions || 0) > 0) {
+    metaParts.push(
+      safeReached
+        ? `<span class="party-stat safe">${icon('water', 'icon-sm')}<span>Вода / задания</span></span>`
+        : `<span class="party-stat tabular">${icon('glass', 'icon-sm')}<span>${p.alcoholPortions}/${ALCOHOL_PORTION_LIMIT}</span></span>`
+    );
+  }
+  if ((p.showdownLossStreak || 0) > 0) {
+    metaParts.push(
+      `<span class="party-stat tabular ${p.showdownLossStreak >= 2 ? 'warn' : ''}">${p.showdownLossStreak}/${SHOWDOWN_LOSS_SIP_THRESHOLD} вскр.</span>`
+    );
+  }
 
   return `
     <div class="${rowClasses}">
-      <div class="avatar">
-        ${escapeHtml(initial)}
-        ${isDealer ? '<span class="dealer-dot" title="Дилер">D</span>' : ''}
+      <div class="seat-marker">
+        ${
+          isDealer
+            ? '<span class="dealer-puck" title="Дилер">D</span>'
+            : `<span class="seat-index tabular">${idx + 1}</span>`
+        }
       </div>
 
-      <div class="player-main">
-        <div class="player-name-line">
-          <span class="player-name">${escapeHtml(p.name)}${isMe ? ' (вы)' : ''}</span>
-          ${isSB ? '<span class="tag tag-sb">МБ</span>' : ''}
-          ${isBB ? '<span class="tag tag-bb">ББ</span>' : ''}
-          ${p.isHost ? '<span class="tag tag-host">Вед.</span>' : ''}
-          ${p.allIn && !p.folded && state.phase !== 'hand_over' ? '<span class="tag tag-allin">Ва-банк</span>' : ''}
-          ${p.folded && state.phase !== 'hand_over' ? `<span class="tag tag-fold">${p.inHand ? 'Пас' : 'Ждёт'}</span>` : ''}
+      <div class="seat-body">
+        <div class="seat-name-row">
+          <span class="seat-name">${escapeHtml(p.name)}</span>
+          ${isMe ? '<span class="seat-me-tag">вы</span>' : ''}
+          ${p.isHost ? '<span class="seat-host-tag">вед.</span>' : ''}
+          ${isSB ? '<span class="badge badge-blind">МБ</span>' : ''}
+          ${isBB ? '<span class="badge badge-bb">ББ</span>' : ''}
+          ${p.allIn && !p.folded && state.phase !== 'hand_over' ? '<span class="badge badge-allin">Ва-банк</span>' : ''}
+          ${p.folded && state.phase !== 'hand_over' ? `<span class="badge badge-fold">${p.inHand ? 'Пас' : 'Ждёт'}</span>` : ''}
           ${
             pen
-              ? `<button class="tag tag-penalty" data-open-penalty="${escapeHtml(p.uid)}">${pen.rebuyAmount > 0 ? 'Порция / +20' : 'Глоток'}</button>`
+              ? `<button class="tag-penalty ${pen.safeMode ? 'safe' : ''}" data-open-penalty="${escapeHtml(p.uid)}">${pen.rebuyAmount > 0 ? `+${pen.rebuyAmount}` : 'Глоток'}</button>`
               : ''
           }
         </div>
-
-        <div class="player-sub-line">
-          ${p.roundBet > 0 ? `<span class="bet-pill tabular">Ставка ${p.roundBet}</span>` : ''}
-          ${
-            (p.alcoholPortions || 0) > 0
-              ? `<span class="stat-mini tabular ${safeReached ? 'safe' : ''}">${safeReached ? '💧 Вода/задания' : `🥃 ${p.alcoholPortions}/${ALCOHOL_PORTION_LIMIT}`}</span>`
-              : ''
-          }
-          ${
-            (p.showdownLossStreak || 0) > 0
-              ? `<span class="stat-mini tabular ${p.showdownLossStreak >= 2 ? 'warn' : ''}">Проигрыши: ${p.showdownLossStreak}/${SHOWDOWN_LOSS_SIP_THRESHOLD}</span>`
-              : ''
-          }
-        </div>
+        ${metaParts.length > 0 ? `<div class="seat-meta-row">${metaParts.join('')}</div>` : ''}
       </div>
 
-      <div class="player-stack">
-        <span class="stack-num tabular ${p.chips === 0 ? 'zero' : ''}">${p.chips}</span>
-        <span class="stack-label">фишек</span>
-      </div>
+      <div class="seat-stack tabular ${p.chips === 0 ? 'zero' : ''}">${p.chips}</div>
     </div>
   `;
 }
@@ -928,7 +1108,7 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
             }
             ${
               host && ui.room.history.length > 0
-                ? `<button id="btn-dock-undo" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>↺ Отмена</button>`
+                ? `<button id="btn-dock-undo" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>`
                 : ''
             }
           </div>
@@ -937,38 +1117,28 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
     }
 
     const actor = state.players.find((p) => p.uid === effectiveActorUid) || getMe();
-    const callLabel = opts.isCallAllIn
-      ? `Колл ${opts.callAmount} (Ва-банк)`
-      : opts.canCall
-        ? `Колл ${opts.callAmount}`
-        : 'Колл';
-
     const raiseBtnLabel = state.currentBet === 0 ? 'Ставка' : 'Повысить';
-    const halfPot = Math.max(opts.minRaiseTo, Math.min(opts.maxRaiseTo, actor.roundBet + Math.ceil(state.potTotal / 2)));
-    const fullPot = Math.max(opts.minRaiseTo, Math.min(opts.maxRaiseTo, actor.roundBet + state.potTotal));
+    const presets = opts.canRaise ? buildRaisePresets(opts, actor, state.potTotal) : [];
 
-    return `
-      ${
-        actingAsProxy
-          ? `
+    const proxyBanner = actingAsProxy
+      ? `
         <div class="proxy-banner">
-          <span>Ход ведущего за игрока: <strong>${escapeHtml(actor.name)}</strong></span>
-          <button id="btn-host-proxy-close" class="btn btn-sm btn-ghost">Скрыть</button>
+          <span>Ход за игрока: <strong>${escapeHtml(actor?.name || '')}</strong></span>
+          <button id="btn-host-proxy-close" type="button" class="btn btn-sm btn-ghost">Скрыть</button>
         </div>
       `
-          : ''
-      }
+      : '';
 
-      ${
-        ui.raiseOpen && opts.canRaise
-          ? `
+    if (ui.raiseOpen && opts.canRaise) {
+      return `
+        ${proxyBanner}
         <div class="raise-drawer">
           <div class="raise-top">
             <span>${state.currentBet === 0 ? 'Размер ставки' : 'Повысить до'}</span>
             <strong id="raise-value-label" class="tabular">${ui.raiseValue}</strong>
           </div>
           <div class="raise-slider-row">
-            <button id="btn-raise-minus" class="stepper-btn" type="button">−</button>
+            <button id="btn-raise-minus" class="stepper-btn" type="button" aria-label="Уменьшить ставку">${icon('minus')}</button>
             <input
               id="input-raise-range"
               class="raise-range"
@@ -977,39 +1147,64 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
               max="${opts.maxRaiseTo}"
               step="1"
               value="${ui.raiseValue}"
+              aria-label="Сумма ставки"
             />
-            <button id="btn-raise-plus" class="stepper-btn" type="button">+</button>
+            <button id="btn-raise-plus" class="stepper-btn" type="button" aria-label="Увеличить ставку">${icon('plus')}</button>
           </div>
           <div class="raise-presets">
-            <button class="preset-btn tabular" data-preset="${opts.minRaiseTo}">Мин (${opts.minRaiseTo})</button>
-            <button class="preset-btn tabular" data-preset="${halfPot}">½ (${halfPot})</button>
-            <button class="preset-btn tabular" data-preset="${fullPot}">Банк (${fullPot})</button>
-            <button class="preset-btn tabular" data-preset="${opts.maxRaiseTo}">Макс (${opts.maxRaiseTo})</button>
+            ${presets
+              .map(
+                (pr) => `
+              <button
+                type="button"
+                class="preset-btn tabular ${ui.raiseValue === pr.value ? 'active' : ''}"
+                data-preset="${pr.value}"
+              >${escapeHtml(pr.label)}${pr.label === String(pr.value) ? '' : ` · ${pr.value}`}</button>
+            `
+              )
+              .join('')}
           </div>
           <div class="dock-row">
-            <button id="btn-raise-cancel" class="btn btn-sm btn-ghost">Отмена</button>
-            <button id="btn-raise-confirm" class="btn btn-sm btn-primary tabular" ${ui.busy ? 'disabled' : ''}>
+            <button id="btn-raise-cancel" type="button" class="btn btn-sm btn-ghost">Отмена</button>
+            <button id="btn-raise-confirm" type="button" class="btn btn-sm btn-primary tabular" ${ui.busy ? 'disabled' : ''}>
               ${state.currentBet === 0 ? 'Поставить' : 'Повысить до'} ${ui.raiseValue}
             </button>
           </div>
         </div>
-      `
+      `;
+    }
+
+    // Middle mutually-exclusive button: either Check OR Call (never both!)
+    const middleBtn = opts.canCheck
+      ? `<button id="btn-act-check" class="btn btn-call" ${ui.busy ? 'disabled' : ''}>Чек</button>`
+      : `<button id="btn-act-call" class="btn btn-call tabular" ${!opts.canCall || ui.busy ? 'disabled' : ''}>${
+          opts.isCallAllIn ? `Колл ${opts.callAmount} · Ва-банк` : `Колл ${opts.callAmount}`
+        }</button>`;
+
+    // Right slot: Raise when allowed, All-in when player can shove but not min-raise,
+    // or omitted when Call itself is already an all-in (prevents duplicate button!)
+    let rightBtn = '';
+    if (opts.canRaise) {
+      rightBtn = `<button id="btn-act-raise" class="btn btn-primary" ${ui.busy ? 'disabled' : ''}>${raiseBtnLabel}</button>`;
+    } else if (!opts.isCallAllIn && opts.canAllIn) {
+      rightBtn = `<button id="btn-act-allin" class="btn btn-danger tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк (${opts.allInAmount})</button>`;
+    }
+
+    const primaryRowClass = rightBtn ? 'bet-primary-row' : 'bet-primary-row two-col';
+
+    return `
+      ${proxyBanner}
+      <div class="${primaryRowClass}">
+        <button id="btn-act-fold" class="btn btn-secondary" ${!opts.canFold || ui.busy ? 'disabled' : ''}>Пас</button>
+        ${middleBtn}
+        ${rightBtn}
+      </div>
+
+      ${
+        opts.canRaise && opts.canAllIn
+          ? `<button id="btn-act-allin" class="btn btn-danger-outline btn-full tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк · ${opts.allInAmount}</button>`
           : ''
       }
-
-      <div class="action-grid-top">
-        <button id="btn-act-fold" class="btn btn-secondary" ${!opts.canFold || ui.busy ? 'disabled' : ''}>Пас</button>
-        <button id="btn-act-check" class="btn btn-emerald" ${!opts.canCheck || ui.busy ? 'disabled' : ''}>Чек</button>
-        <button id="btn-act-call" class="btn btn-emerald tabular" ${!opts.canCall || ui.busy ? 'disabled' : ''}>${callLabel}</button>
-      </div>
-      <div class="action-grid-bottom">
-        <button id="btn-act-raise" class="btn btn-primary" ${!opts.canRaise || ui.busy ? 'disabled' : ''}>
-          ${raiseBtnLabel}
-        </button>
-        <button id="btn-act-allin" class="btn btn-danger tabular" ${!opts.canAllIn || ui.busy ? 'disabled' : ''}>
-          Ва-банк (${opts.allInAmount})
-        </button>
-      </div>
     `;
   }
 
@@ -1029,28 +1224,28 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
 
     return `
       <div class="showdown-panel">
-        <p class="showdown-hint">Отметьте победителя для каждого банка (при ничьей выберите нескольких):</p>
+        <p class="showdown-hint">Выберите победителя для каждого банка (несколько — при ничьей):</p>
         ${state.pots
           .map((pot) => {
             const selectedSet = ui.showdownSelection[pot.id] || new Set();
             return `
-            <div class="showdown-pot-block">
+            <div class="showdown-pot">
               <div class="showdown-pot-head">
                 <strong>${escapeHtml(pot.label)}</strong>
-                <span class="tabular">${pot.amount} фишек${selectedSet.size > 1 ? ' (делёж)' : ''}</span>
+                <span class="tabular">${pot.amount}${selectedSet.size > 1 ? ' · делёж' : ''}</span>
               </div>
-              <div class="winner-choices">
+              <div class="winner-grid">
                 ${pot.eligibleUids
                   .map((eUid) => {
                     const pl = state.players.find((x) => x.uid === eUid);
                     const sel = selectedSet.has(eUid);
                     return `
                     <button
-                      class="winner-chip ${sel ? 'selected' : ''}"
+                      class="winner-pill ${sel ? 'selected' : ''}"
                       data-pot-id="${escapeHtml(pot.id)}"
                       data-winner-uid="${escapeHtml(eUid)}"
                     >
-                      ${sel ? '✓ ' : ''}${escapeHtml(pl?.name || 'Игрок')}
+                      ${sel ? icon('check', 'icon-sm') : ''}<span>${escapeHtml(pl?.name || 'Игрок')}</span>
                     </button>
                   `;
                   })
@@ -1062,7 +1257,7 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
           .join('')}
       </div>
       <div class="dock-row">
-        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>↺ Отмена</button>
+        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>
         <button id="btn-confirm-showdown" class="btn btn-primary" ${!allPotsSelected || ui.busy ? 'disabled' : ''}>
           Присудить банк
         </button>
@@ -1078,13 +1273,13 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
     ${
       awards.length > 0
         ? `
-      <div class="result-summary">
+      <div class="result-strip">
         ${awards
           .map(
             (a) => `
           <div>
             <strong>${escapeHtml(a.potLabel)}:</strong>
-            ${escapeHtml(a.winnerNames.join(', '))} (+${a.amount})
+            ${escapeHtml(a.winnerNames.join(', '))} <span class="mono tabular">(+${a.amount})</span>
           </div>
         `
           )
@@ -1097,14 +1292,14 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
     ${
       blockingRebuys.length > 0 && host
         ? `
-      <div class="showdown-hint">
-        Ждём подтверждения +20 фишек:
+      <div class="blocking-rebuys">
+        <span>Ожидают +${STARTING_CHIPS}:</span>
         ${blockingRebuys
           .map((pen) => {
             const pl = state.players.find((x) => x.uid === pen.uid);
-            return `<button class="tag tag-penalty" data-open-penalty="${escapeHtml(pen.uid)}">${escapeHtml(pl?.name || 'Игрок')}</button>`;
+            return `<button class="tag-penalty ${pen.safeMode ? 'safe' : ''}" data-open-penalty="${escapeHtml(pen.uid)}">${escapeHtml(pl?.name || 'Игрок')}</button>`;
           })
-          .join(' ')}
+          .join('')}
       </div>
     `
         : ''
@@ -1114,7 +1309,7 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
       host
         ? `
       <div class="dock-row">
-        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>↺ Отменить</button>
+        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>
         <button id="btn-next-hand" class="btn btn-primary" ${blockingRebuys.length > 0 || ui.busy ? 'disabled' : ''}>
           Следующая раздача
         </button>
@@ -1122,7 +1317,7 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
     `
         : `
       <div class="waiting-bar">
-        <span class="waiting-text">Раздача завершена • Ждём ведущего…</span>
+        <span class="waiting-text">Раздача завершена · Ждём ведущего…</span>
       </div>
     `
     }
@@ -1182,6 +1377,10 @@ function bindTableEvents(state, opts, actingAsProxy) {
     if (confirmBtn) {
       confirmBtn.textContent = `${state.currentBet === 0 ? 'Поставить' : 'Повысить до'} ${clamped}`;
     }
+    document.querySelectorAll('[data-preset]').forEach((presetBtn) => {
+      const presetVal = Number(presetBtn.getAttribute('data-preset'));
+      presetBtn.classList.toggle('active', presetVal === clamped);
+    });
   };
 
   document.getElementById('input-raise-range')?.addEventListener('input', (e) => {
@@ -1246,11 +1445,13 @@ function closeModal() {
 function renderModal() {
   if (!ui.activeModal) {
     modalRootEl.classList.add('hidden');
+    modalRootEl.setAttribute('aria-hidden', 'true');
     modalRootEl.innerHTML = '';
     return;
   }
 
   modalRootEl.classList.remove('hidden');
+  modalRootEl.setAttribute('aria-hidden', 'false');
   let content = '';
 
   if (ui.activeModal === 'qr' && ui.room) {
@@ -1259,30 +1460,35 @@ function renderModal() {
     try {
       qrSvg = renderQrSvg(url);
     } catch {
-      qrSvg = '<p style="text-align:center">QR недоступен для слишком длинной ссылки</p>';
+      qrSvg = '<p class="qr-fallback">QR-код недоступен для слишком длинной ссылки</p>';
     }
     content = `
       <div class="modal-header">
-        <h2>Пригласить друзей</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">×</button>
+        <h2>Пригласить за стол</h2>
+        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
       </div>
-      <div class="qr-wrap">${qrSvg}</div>
-      <div style="text-align:center">
-        <div class="invite-code-big" style="font-size:28px">${escapeHtml(ui.room.code)}</div>
-        <p class="mode-desc" style="word-break:break-all;margin-top:6px">${escapeHtml(url)}</p>
+      <div class="qr-frame">${qrSvg}</div>
+      <div class="qr-meta">
+        <div class="qr-code-text">${escapeHtml(ui.room.code)}</div>
+        <p class="qr-url">${escapeHtml(url)}</p>
       </div>
-      <button id="btn-modal-copy" class="btn btn-primary btn-full">Скопировать ссылку</button>
+      <button id="btn-modal-copy" class="btn btn-primary btn-full">
+        ${icon('copy', 'icon-sm')}
+        <span>Скопировать ссылку</span>
+      </button>
     `;
   } else if (ui.activeModal === 'log' && ui.room) {
     const logs = ui.room.state.log || [];
     content = `
       <div class="modal-header">
         <h2>История стола</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">×</button>
+        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
       </div>
-      <ul class="log-list">
-        ${logs.length > 0 ? logs.map((line) => `<li>${escapeHtml(line)}</li>`).join('') : '<li>Пока нет событий</li>'}
-      </ul>
+      ${
+        logs.length > 0
+          ? `<ul class="log-timeline">${logs.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`
+          : '<div class="log-empty">Пока нет событий</div>'
+      }
     `;
   } else if (ui.activeModal === 'settings' && ui.room) {
     const host = isHost();
@@ -1293,13 +1499,13 @@ function renderModal() {
     content = `
       <div class="modal-header">
         <h2>Настройки стола</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">×</button>
+        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
       </div>
 
       ${
         ui.backend?.mode === 'p2p'
           ? `
-        <div class="surface-inset" style="padding:10px 12px;font-size:13px;color:var(--ink-secondary)">
+        <div class="p2p-status-box">
           ${
             host
               ? `Ваш телефон держит комнату <strong>${escapeHtml(ui.room.code)}</strong> (подключено друзей: ${ui.connStatus.peersOnline || 0}).${ui.connStatus.wakeLocked ? ' Экран не гаснет автоматически.' : ''}`
@@ -1313,14 +1519,14 @@ function renderModal() {
       ${
         canTransferHost
           ? `
-        <div class="settings-group">
+        <div class="settings-section">
           <h3>Передать права ведущего</h3>
           ${otherPlayers
             .map(
               (p) => `
-            <div class="host-transfer-row">
+            <div class="settings-row">
               <strong>${escapeHtml(p.name)}</strong>
-              <button class="btn btn-sm btn-secondary" data-transfer-host="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''}>Сделать ведущим</button>
+              <button class="btn btn-sm btn-secondary" data-transfer-host="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''}>Назначить</button>
             </div>
           `
             )
@@ -1333,16 +1539,16 @@ function renderModal() {
       ${
         canReorder
           ? `
-        <div class="settings-group">
+        <div class="settings-section">
           <h3>Рассадка между раздачами</h3>
           ${ui.room.state.players
             .map(
               (p, idx) => `
-            <div class="host-transfer-row">
-              <span>${idx + 1}. ${escapeHtml(p.name)}</span>
+            <div class="settings-row">
+              <span><span class="mono">${idx + 1}.</span> ${escapeHtml(p.name)}</span>
               <div class="seat-controls">
-                <button class="mini-btn" data-set-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''}>↑</button>
-                <button class="mini-btn" data-set-down="${escapeHtml(p.uid)}" ${idx === ui.room.state.players.length - 1 || ui.busy ? 'disabled' : ''}>↓</button>
+                <button class="mini-btn" data-set-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Поднять ${escapeHtml(p.name)} выше">${icon('chevronUp', 'icon-sm')}</button>
+                <button class="mini-btn" data-set-down="${escapeHtml(p.uid)}" ${idx === ui.room.state.players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Опустить ${escapeHtml(p.name)} ниже">${icon('chevronDown', 'icon-sm')}</button>
               </div>
             </div>
           `
@@ -1353,30 +1559,34 @@ function renderModal() {
           : ''
       }
 
-      <div class="settings-group">
+      <div class="settings-section">
         <h3>Счётчики вечера</h3>
         ${ui.room.state.players
           .map(
             (p) => `
-          <div class="host-transfer-row">
+          <div class="settings-row">
             <span>${escapeHtml(p.name)}</span>
-            <span class="tabular" style="font-size:12.5px;color:var(--ink-secondary)">
-              Порции: ${p.alcoholPortions || 0}/${ALCOHOL_PORTION_LIMIT} • Глотки: ${p.sipsCount || 0} • Вода/зад: ${(p.waterCount || 0) + (p.daresCount || 0)}
-            </span>
+            <div class="evening-metrics tabular">
+              <span class="evening-metric"><span class="evening-metric-label">Порции</span> ${p.alcoholPortions || 0}/${ALCOHOL_PORTION_LIMIT}</span>
+              <span class="evening-metric"><span class="evening-metric-label">Глотки</span> ${p.sipsCount || 0}</span>
+              <span class="evening-metric"><span class="evening-metric-label">Вода/зад.</span> ${(p.waterCount || 0) + (p.daresCount || 0)}</span>
+            </div>
           </div>
         `
           )
           .join('')}
       </div>
 
-      ${
-        host && ui.backend?.mode === 'p2p'
-          ? `
-        <button id="btn-close-room-host" class="btn btn-danger btn-full">Закрыть стол для всех</button>
-        <button id="btn-leave-room" class="btn btn-ghost btn-full">Свернуть на главную (стол сохранится)</button>
-      `
-          : '<button id="btn-leave-room" class="btn btn-danger btn-full">Выйти из комнаты</button>'
-      }
+      <div class="settings-actions">
+        ${
+          host && ui.backend?.mode === 'p2p'
+            ? `
+          <button id="btn-close-room-host" class="btn btn-danger btn-full">Закрыть стол для всех</button>
+          <button id="btn-leave-room" class="btn btn-ghost btn-full">Свернуть на главную (стол сохранится)</button>
+        `
+            : '<button id="btn-leave-room" class="btn btn-danger-outline btn-full">Выйти из комнаты</button>'
+        }
+      </div>
     `;
   } else if (typeof ui.activeModal === 'object' && ui.activeModal.type === 'penalty' && ui.room) {
     const targetUid = ui.activeModal.targetUid;
@@ -1394,29 +1604,29 @@ function renderModal() {
     content = `
       <div class="modal-header">
         <h2>${escapeHtml(pl.name)}</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">×</button>
+        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
       </div>
 
-      <span class="penalty-badge ${pen.safeMode ? 'safe' : ''}">
+      <span class="penalty-chip ${pen.safeMode ? 'safe' : ''}">
         ${
           pen.safeMode
-            ? `Лимит ${ALCOHOL_PORTION_LIMIT}/${ALCOHOL_PORTION_LIMIT} • Без алкоголя`
+            ? `Лимит ${ALCOHOL_PORTION_LIMIT}/${ALCOHOL_PORTION_LIMIT} · Без алкоголя`
             : pen.type === 'portion'
-              ? `Порция • потом +${pen.rebuyAmount} фишек`
-              : '3 проигрыша на вскрытии • Глоток'
+              ? `Порция · затем +${pen.rebuyAmount} фишек`
+              : `${SHOWDOWN_LOSS_SIP_THRESHOLD} поражения на вскрытии · Глоток`
         }
       </span>
 
-      <div>
-        <h3 style="margin:0 0 6px;font-size:19px;line-height:1.25">${escapeHtml(pen.title)}</h3>
-        <p class="mode-desc">${escapeHtml(pen.subtitle)}</p>
-        ${actingForOther ? '<p class="mode-desc" style="color:var(--gold-bright);margin-top:6px">Вы подтверждаете карточку как ведущий.</p>' : ''}
+      <div class="penalty-copy">
+        <h3 class="penalty-title">${escapeHtml(pen.title)}</h3>
+        <p class="penalty-subtitle">${escapeHtml(pen.subtitle)}</p>
+        ${actingForOther ? '<p class="penalty-host-note">Вы подтверждаете карточку как ведущий.</p>' : ''}
       </div>
 
       <div class="portion-meter">
         <div class="portion-meter-head">
           <span>Счётчик порций (глотки не в счёт)</span>
-          <span class="tabular">${filledCount} / ${ALCOHOL_PORTION_LIMIT}</span>
+          <span class="mono tabular">${filledCount} / ${ALCOHOL_PORTION_LIMIT}</span>
         </div>
         <div class="portion-bars">
           ${[0, 1, 2, 3]
@@ -1431,34 +1641,38 @@ function renderModal() {
       ${
         pen.safeMode
           ? `
-        <div class="dare-box">
-          <span class="dare-box-label">Задание на выбор</span>
+        <div class="dare-card">
+          <span class="dare-card-label">Задание на выбор</span>
           <p class="dare-text">${escapeHtml(pen.dare || '')}</p>
-          <button id="btn-reroll-dare" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>↻ Другое задание</button>
+          <button id="btn-reroll-dare" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>
+            ${icon('refresh', 'icon-sm')}
+            <span>Другое задание</span>
+          </button>
         </div>
 
         <div class="penalty-actions">
-          <button class="btn btn-ice btn-full" data-pen-choice="water" ${ui.busy ? 'disabled' : ''}>
-            Выпил(а) воды${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount} фишек)` : ''}
+          <button class="btn btn-safe btn-full" data-pen-choice="water" ${ui.busy ? 'disabled' : ''}>
+            ${icon('water', 'icon-sm')}
+            <span>Выпил(а) воды${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}</span>
           </button>
           <button class="btn btn-primary btn-full" data-pen-choice="dare" ${ui.busy ? 'disabled' : ''}>
-            Выполнил(а) задание${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount} фишек)` : ''}
+            Выполнил(а) задание${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
           </button>
           <button class="btn btn-ghost btn-full" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>
-            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount} фишек)` : ''}
+            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
           </button>
         </div>
       `
           : `
         <div class="penalty-actions">
           <button class="btn btn-primary btn-full" data-pen-choice="alcohol" ${ui.busy ? 'disabled' : ''}>
-            ${pen.type === 'portion' ? `Выпил(а) порцию (+${pen.rebuyAmount} фишек)` : 'Сделал(а) глоток'}
+            ${pen.type === 'portion' ? `Выпил(а) порцию (+${pen.rebuyAmount})` : 'Сделал(а) глоток'}
           </button>
-          <button class="btn btn-emerald btn-full" data-pen-choice="non_alc" ${ui.busy ? 'disabled' : ''}>
-            Безалкогольный вариант${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount} фишек)` : ''}
+          <button class="btn btn-call btn-full" data-pen-choice="non_alc" ${ui.busy ? 'disabled' : ''}>
+            Безалкогольный вариант${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
           </button>
           <button class="btn btn-ghost btn-full" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>
-            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount} фишек)` : ''}
+            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
           </button>
         </div>
       `
@@ -1468,7 +1682,10 @@ function renderModal() {
 
   modalRootEl.innerHTML = `
     <div id="modal-backdrop" class="modal-backdrop">
-      <div class="modal-sheet">${content}</div>
+      <div class="modal-sheet">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        ${content}
+      </div>
     </div>
   `;
 
@@ -1544,6 +1761,12 @@ function boot() {
     ui.homeTab = 'join';
     ui.joinCode = urlRoom.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
   }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && ui.activeModal) {
+      closeModal();
+    }
+  });
 
   render();
 }
