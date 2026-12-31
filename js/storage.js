@@ -7,15 +7,41 @@ const FIREBASE_VERSION = '10.14.1';
 const LOCAL_STORAGE_PREFIX = 'poker_babi_local_room_v1_';
 const LOCAL_UID_KEY = 'poker_babi_local_uid_v1';
 
+const memoryFallback = new Map();
+
+function safeGetItem(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return memoryFallback.has(key) ? memoryFallback.get(key) : null;
+  }
+}
+
+function safeSetItem(key, val) {
+  try {
+    localStorage.setItem(key, val);
+  } catch {
+    memoryFallback.set(key, String(val));
+  }
+}
+
+function safeRemoveItem(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    memoryFallback.delete(key);
+  }
+}
+
 function sanitize(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
 function getOrCreateLocalUid() {
-  let uid = localStorage.getItem(LOCAL_UID_KEY);
+  let uid = safeGetItem(LOCAL_UID_KEY);
   if (!uid) {
     uid = 'local_' + Math.random().toString(36).slice(2, 10);
-    localStorage.setItem(LOCAL_UID_KEY, uid);
+    safeSetItem(LOCAL_UID_KEY, uid);
   }
   return uid;
 }
@@ -63,7 +89,7 @@ export class LocalTableBackend {
   }
 
   _read(code) {
-    const raw = localStorage.getItem(this._key(code));
+    const raw = safeGetItem(this._key(code));
     if (!raw) return null;
     try {
       return normalizeRoom(JSON.parse(raw));
@@ -74,9 +100,9 @@ export class LocalTableBackend {
 
   _write(code, room) {
     if (room === null) {
-      localStorage.removeItem(this._key(code));
+      safeRemoveItem(this._key(code));
     } else {
-      localStorage.setItem(this._key(code), JSON.stringify(sanitize(room)));
+      safeSetItem(this._key(code), JSON.stringify(sanitize(room)));
     }
     this.room = room ? normalizeRoom(room) : null;
     if (this.stateCb) this.stateCb(this.room);
@@ -129,7 +155,7 @@ export class LocalTableBackend {
 
   closeRoomAsHost() {
     if (this.roomCode) {
-      localStorage.removeItem(this._key(this.roomCode));
+      safeRemoveItem(this._key(this.roomCode));
     }
     this.destroy();
   }

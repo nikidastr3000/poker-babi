@@ -14,31 +14,59 @@ import { createBackend } from './storage.js';
 import { renderQrSvg } from './qr.js';
 
 const SESSION_KEY = 'poker_babi_session_v2';
+const SOUND_KEY = 'poker_babi_sound_v1';
 const LOCAL_SAMPLE_NAMES = ['Аня', 'Боря', 'Вика', 'Дима', 'Лена', 'Макс', 'Оля', 'Петя'];
+
+// In-memory storage fallback for Safari Private Mode & restricted in-app WebViews
+const memStore = new Map();
+
+function safeGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return memStore.has(key) ? memStore.get(key) : null;
+  }
+}
+
+function safeSet(key, val) {
+  try {
+    localStorage.setItem(key, String(val));
+  } catch {
+    memStore.set(key, String(val));
+  }
+}
 
 const ui = {
   backend: null,
   preferredMode: 'p2p', // 'p2p' | 'local' | 'firebase'
   roomCode: null,
   room: null,
-  connStatus: { state: 'idle', label: '', peersOnline: 0, wakeLocked: false },
+  connStatus: { state: 'idle', label: '', peersOnline: 0, wakeLocked: false, brokersOnline: 0 },
   busy: false,
 
   // Home form state
   homeTab: 'join', // 'join' | 'create'
   playerName: '',
   joinCode: '',
+  homeError: null,
+  canReclaimName: false,
   localAddName: '',
+  manualAddName: '',
 
   // Table UI transient state
   raiseOpen: false,
   raiseValue: BIG_BLIND,
-  hostProxyOpen: false, // Emergency: host acts for current player if their phone died
+  allInArmed: false,
+  allInArmTimer: null,
+  hostProxyOpen: false,
   showdownSelection: {}, // { [potId]: Set<uid> }
   activeModal: null, // null | 'qr' | 'log' | 'settings' | { type: 'penalty', targetUid }
+  renderedModalKey: null,
   dismissedPenaltyKey: null,
   localAutoFollow: true,
-  lastNotifiedTurnKey: null
+  soundEnabled: safeGet(SOUND_KEY) !== '0',
+  lastNotifiedTurnKey: null,
+  lastAnnouncedStreetKey: null
 };
 
 const appEl = document.getElementById('app');
@@ -61,7 +89,9 @@ const ICONS = {
   minus: '<path d="M5 12h14"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
   water: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>',
-  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>'
+  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>',
+  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  volumeOff: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>'
 };
 
 function icon(name, extraClass = '') {
@@ -80,6 +110,50 @@ function renderBrandChipSvg() {
   </svg>`;
 }
 
+// ==================== AUDIO CUES (iOS Safari friendly) ====================
+
+let audioCtx = null;
+
+function unlockAudio() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  } catch {
+    // ignore unsupported browsers
+  }
+}
+
+function playTone(freq, durationSec, delaySec = 0, volume = 0.08) {
+  if (!ui.soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
+  try {
+    const now = audioCtx.currentTime + delaySec;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(volume, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + durationSec + 0.02);
+  } catch {
+    // ignore audio errors
+  }
+}
+
+function playTurnCue() {
+  playTone(580, 0.09, 0, 0.085);
+  playTone(760, 0.12, 0.1, 0.075);
+}
+
+function playStreetCue() {
+  playTone(440, 0.08, 0, 0.06);
+}
+
 // ==================== HELPERS ====================
 
 function escapeHtml(str) {
@@ -95,10 +169,13 @@ function showToast(message, type = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${type === 'error' ? 'toast-error' : type === 'success' ? 'toast-success' : ''}`;
   el.textContent = message;
-  toastContainerEl.appendChild(el);
-  setTimeout(() => {
+  const duration = type === 'error' ? 6000 : 3400;
+  const timer = setTimeout(() => el.remove(), duration);
+  el.addEventListener('click', () => {
+    clearTimeout(timer);
     el.remove();
-  }, 3400);
+  });
+  toastContainerEl.appendChild(el);
 }
 
 function vibrate(pattern = 25) {
@@ -111,7 +188,7 @@ function vibrate(pattern = 25) {
 
 function loadSession() {
   try {
-    const raw = localStorage.getItem(SESSION_KEY);
+    const raw = safeGet(SESSION_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -120,9 +197,9 @@ function loadSession() {
 
 function saveSession(data) {
   try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify(data));
+    safeSet(SESSION_KEY, JSON.stringify(data));
   } catch {
-    // ignore private browsing quota errors
+    // ignore
   }
 }
 
@@ -156,6 +233,17 @@ function getMe() {
   return ui.room.state.players.find((p) => p.uid === myUid()) || null;
 }
 
+function clearAllInArm() {
+  if (ui.allInArmTimer) {
+    clearTimeout(ui.allInArmTimer);
+    ui.allInArmTimer = null;
+  }
+  ui.allInArmed = false;
+}
+
+/**
+ * Smart raise presets tailored to home-game stacks (e.g., 20-chip preflop -> Мин · 4, 6, 10, Ва-банк · 20).
+ */
 function buildRaisePresets(opts, actor, potTotal) {
   const min = opts.minRaiseTo;
   const max = opts.maxRaiseTo;
@@ -164,17 +252,18 @@ function buildRaisePresets(opts, actor, potTotal) {
   }
 
   const baseBet = actor?.roundBet || 0;
-  const halfPot = Math.max(min, Math.min(max, baseBet + Math.ceil(potTotal / 2)));
-  const fullPot = Math.max(min, Math.min(max, baseBet + potTotal));
+  const stepSmall = Math.min(max, Math.max(min + BIG_BLIND, baseBet + Math.ceil(potTotal / 2)));
+  const potBet = baseBet + potTotal;
+  const midStack = Math.round((min + max) / 2);
+  const stepMed = Math.min(max, potBet > stepSmall && potBet < max ? potBet : midStack);
 
   const candidates = [
     { label: 'Мин', value: min },
-    { label: '½ банка', value: halfPot },
-    { label: 'Банк', value: fullPot },
+    { label: `${stepSmall}`, value: stepSmall },
+    { label: `${stepMed}`, value: stepMed },
     { label: 'Ва-банк', value: max }
   ];
 
-  // Deduplicate by numeric value while keeping Мин first and Ва-банк last
   const byValue = new Map();
   for (const item of candidates) {
     if (!byValue.has(item.value)) {
@@ -184,32 +273,75 @@ function buildRaisePresets(opts, actor, potTotal) {
     }
   }
 
-  const list = Array.from(byValue.values()).sort((a, b) => a.value - b.value);
+  return Array.from(byValue.values()).sort((a, b) => a.value - b.value);
+}
 
-  // If only Мин and Ва-банк remain with room in between, insert a clean midpoint
-  if (list.length === 2 && max - min >= 4) {
-    const mid = Math.round((min + max) / 2);
-    list.splice(1, 0, { label: `${mid}`, value: mid });
+// ==================== SURGICAL DOM CONNECTION UPDATES ====================
+
+function getDotClass(st) {
+  if (st?.state === 'connected') return 'dot-ok';
+  if (st?.state === 'reconnecting' || st?.state === 'connecting') return 'dot-warn';
+  return 'dot-off';
+}
+
+function getP2pStatusHtml() {
+  if (!ui.room) return '';
+  if (isHost()) {
+    const friends = ui.connStatus.peersOnline || 0;
+    const wake = ui.connStatus.wakeLocked ? ' Экран не гаснет автоматически.' : '';
+    const connState = ui.connStatus.state === 'reconnecting' ? ' Идёт переподключение к серверу…' : '';
+    return `Ваш телефон держит комнату <strong>${escapeHtml(ui.room.code)}</strong> (друзей онлайн: ${friends}).${wake}${connState}`;
+  }
+  return `Подключение к ведущему: <strong>${escapeHtml(ui.connStatus.label || 'онлайн')}</strong>.`;
+}
+
+/**
+ * Update topbar dot/badges and Settings status text WITHOUT nuking DOM, scroll, inputs, or modals.
+ */
+function updateConnectionUiInPlace() {
+  if (!ui.room) return;
+  const st = ui.connStatus || {};
+  const dot = document.querySelector('#btn-room-pill .conn-dot');
+  if (dot) {
+    dot.className = `conn-dot ${getDotClass(st)}`;
   }
 
-  return list;
+  const slot = document.getElementById('topbar-conn-slot');
+  if (slot) {
+    if (st.state === 'reconnecting') {
+      slot.innerHTML = `<button id="btn-reconn-badge" type="button" class="reconn-badge" title="Нажмите, чтобы переподключиться">Связь…</button>`;
+      document.getElementById('btn-reconn-badge')?.addEventListener('click', handleReconnectNow);
+    } else if (ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0) {
+      slot.innerHTML = `<span class="peers-badge tabular">+${st.peersOnline}</span>`;
+    } else {
+      slot.innerHTML = '';
+    }
+  }
+
+  const statusBox = document.getElementById('p2p-status-box');
+  if (statusBox) {
+    statusBox.innerHTML = getP2pStatusHtml();
+  }
 }
 
 // ==================== BACKEND LIFECYCLE ====================
 
 function teardownBackend() {
+  clearAllInArm();
   if (ui.backend) {
     ui.backend.destroy();
     ui.backend = null;
   }
   ui.roomCode = null;
   ui.room = null;
-  ui.connStatus = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false };
+  ui.connStatus = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false, brokersOnline: 0 };
   ui.raiseOpen = false;
   ui.hostProxyOpen = false;
   ui.showdownSelection = {};
   ui.activeModal = null;
+  ui.renderedModalKey = null;
   ui.dismissedPenaltyKey = null;
+  ui.lastAnnouncedStreetKey = null;
 }
 
 function createAndWireBackend(mode) {
@@ -220,7 +352,10 @@ function createAndWireBackend(mode) {
 
   backend.onStatus((status) => {
     ui.connStatus = status;
-    render();
+    // Update connection indicators surgically instead of full DOM wipe!
+    if (ui.room) {
+      updateConnectionUiInPlace();
+    }
   });
 
   backend.onClosed((reason) => {
@@ -241,6 +376,7 @@ function createAndWireBackend(mode) {
     const prevPhase = ui.room?.state?.phase;
     const prevHand = ui.room?.state?.handNumber;
     const prevTurn = ui.room?.state?.turnUid;
+    const prevStreet = ui.room?.state?.street;
     ui.room = room;
     ui.roomCode = room.code;
 
@@ -261,22 +397,44 @@ function createAndWireBackend(mode) {
       }
     }
 
-    // Reset transient UI drawers when phase/hand/turn changes
+    // Reset transient drawers & arming when phase/hand/turn changes
     if (prevPhase !== room.state.phase || prevHand !== room.state.handNumber) {
       ui.raiseOpen = false;
       ui.hostProxyOpen = false;
       ui.showdownSelection = {};
+      clearAllInArm();
     } else if (prevTurn !== room.state.turnUid) {
       ui.raiseOpen = false;
       ui.hostProxyOpen = false;
+      clearAllInArm();
     }
 
-    // Haptic nudge when it becomes your turn
+    // Announce physical community-card streets when advancing inside a hand
+    if (room.state.phase === 'betting' && prevHand === room.state.handNumber && prevStreet !== room.state.street) {
+      const sKey = `${room.state.handNumber}_${room.state.street}`;
+      if (ui.lastAnnouncedStreetKey !== sKey) {
+        ui.lastAnnouncedStreetKey = sKey;
+        const prompts = {
+          flop: 'Флоп — выложите 3 общие карты',
+          turn: 'Тёрн — откройте 4-ю карту',
+          river: 'Ривер — откройте 5-ю карту'
+        };
+        if (prompts[room.state.street]) {
+          playStreetCue();
+          showToast(prompts[room.state.street], 'info');
+        }
+      }
+    } else if (prevHand !== room.state.handNumber) {
+      ui.lastAnnouncedStreetKey = `${room.state.handNumber}_${room.state.street}`;
+    }
+
+    // Haptic + audible cue when it becomes your turn (works on iOS Safari!)
     if (room.state.phase === 'betting' && room.state.turnUid === myUid()) {
       const turnKey = `${room.state.handNumber}_${room.state.street}_${room.state.currentBet}_${room.updatedAt}`;
       if (ui.lastNotifiedTurnKey !== turnKey) {
         ui.lastNotifiedTurnKey = turnKey;
         vibrate(30);
+        playTurnCue();
       }
     }
 
@@ -310,7 +468,12 @@ async function runLocked(fn) {
     await fn();
   } catch (err) {
     console.error(err);
-    showToast(err?.message || 'Что-то пошло не так', 'error');
+    const msg = err?.message || 'Что-то пошло не так';
+    if (!ui.room) {
+      ui.homeError = msg;
+      ui.canReclaimName = err?.code === 'NAME_IN_USE';
+    }
+    showToast(msg, 'error');
   } finally {
     ui.busy = false;
     render();
@@ -326,9 +489,13 @@ function resolveLaunchMode() {
 }
 
 async function handleCreateRoom() {
+  unlockAudio();
+  ui.homeError = null;
+  ui.canReclaimName = false;
   const name = ui.playerName.trim();
   if (!name) {
-    showToast('Введите ваше имя', 'error');
+    ui.homeError = 'Введите ваше имя';
+    render();
     return;
   }
   const mode = resolveLaunchMode();
@@ -345,32 +512,40 @@ async function handleCreateRoom() {
   });
 }
 
-async function handleJoinRoom(overrideCode = null) {
+async function handleJoinRoom(overrideCode = null, forceReclaim = false) {
+  unlockAudio();
+  ui.homeError = null;
+  ui.canReclaimName = false;
   const name = ui.playerName.trim();
   const code = (overrideCode || ui.joinCode || '').trim().toUpperCase();
   if (!name) {
-    showToast('Введите ваше имя', 'error');
+    ui.homeError = 'Введите ваше имя';
+    render();
     return;
   }
   if (code.length < 4) {
-    showToast('Введите 4-значный код комнаты', 'error');
+    ui.homeError = 'Введите 4-значный код комнаты';
+    render();
     return;
   }
   const mode = getActiveFirebaseConfig() ? 'firebase' : 'p2p';
   await runLocked(async () => {
     const backend = createAndWireBackend(mode);
-    await backend.joinRoom(code, name);
+    await backend.joinRoom(code, name, { forceReclaim });
     saveSession({
       playerName: name,
       roomCode: code,
       role: 'guest',
       mode
     });
-    showToast(`Вы за столом ${code}`, 'success');
+    showToast(forceReclaim ? `Место «${name}» восстановлено` : `Вы за столом ${code}`, 'success');
   });
 }
 
 async function handleResumeSession() {
+  unlockAudio();
+  ui.homeError = null;
+  ui.canReclaimName = false;
   const session = loadSession();
   if (!session?.roomCode) return;
   ui.playerName = session.playerName || ui.playerName;
@@ -388,8 +563,23 @@ async function handleResumeSession() {
   });
 }
 
+async function handleReconnectNow() {
+  if (!ui.backend || typeof ui.backend.reconnectNow !== 'function') return;
+  showToast('Переподключаемся…', 'info');
+  try {
+    await ui.backend.reconnectNow();
+    if (ui.connStatus.state === 'connected') {
+      showToast('Связь восстановлена', 'success');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Не удалось переподключиться', 'error');
+  }
+  updateConnectionUiInPlace();
+}
+
 async function dispatchCmd(command, payload = {}, successMsg = null, overrideActorUid = null) {
   if (!ui.backend || !ui.roomCode) return;
+  unlockAudio();
   await runLocked(async () => {
     await ui.backend.dispatch(command, payload, overrideActorUid);
     if (successMsg) showToast(successMsg, 'success');
@@ -409,6 +599,17 @@ async function handleAddLocalPlayer(customName = null) {
   await dispatchCmd('join', { name: nextName }, `${nextName} за столом`, botUid);
 }
 
+async function handleAddManualOnlinePlayer() {
+  if (!isHost() || !ui.room) return;
+  const name = (ui.manualAddName || '').trim();
+  if (!name) {
+    showToast('Введите имя игрока', 'error');
+    return;
+  }
+  ui.manualAddName = '';
+  await dispatchCmd('host_add_player', { name }, `${name} добавлен(а)`);
+}
+
 async function handleCopyInvite() {
   if (!ui.roomCode) return;
   const url = getInviteUrl(ui.roomCode);
@@ -421,6 +622,7 @@ async function handleCopyInvite() {
 }
 
 async function handleBetAction(action, raiseTo = null, asHostProxy = false) {
+  clearAllInArm();
   ui.raiseOpen = false;
   ui.hostProxyOpen = false;
   const cmd = asHostProxy ? 'host_act_for_turn' : 'bet';
@@ -440,6 +642,7 @@ async function handleConfirmShowdown() {
 // ==================== RENDERING ====================
 
 function render() {
+  const prevScrollY = window.scrollY;
   if (!ui.room && ui.roomCode) {
     renderConnecting();
   } else if (!ui.room) {
@@ -450,6 +653,9 @@ function render() {
     renderTable();
   }
   renderModal();
+  if (ui.room && prevScrollY > 0) {
+    window.scrollTo({ top: prevScrollY, behavior: 'instant' });
+  }
 }
 
 function renderConnecting() {
@@ -551,6 +757,28 @@ function renderHome() {
                 value="${escapeHtml(ui.joinCode)}"
               />
             </div>
+          `
+              : ''
+          }
+
+          ${
+            ui.homeError
+              ? `
+            <div class="form-error" role="alert">
+              <p>${escapeHtml(ui.homeError)}</p>
+              ${
+                ui.canReclaimName && !isLocal && ui.homeTab === 'join'
+                  ? `<button id="btn-reclaim-seat" type="button" class="btn btn-sm btn-secondary btn-full" ${ui.busy ? 'disabled' : ''}>Занять своё место</button>`
+                  : ''
+              }
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            !isLocal && ui.homeTab === 'join'
+              ? `
             <button id="btn-submit-join" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
               ${ui.busy ? '<span class="spinner" aria-hidden="true"></span>Подключаемся…' : 'Войти за стол'}
             </button>
@@ -573,7 +801,7 @@ function renderHome() {
       <div class="mode-selector" role="radiogroup" aria-label="Режим игры">
         <button id="mode-p2p" class="mode-option ${!isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${!isLocal}">
           <strong>У каждого свой телефон</strong>
-          <span>Телефон ведущего держит стол — без регистрации и настроек</span>
+          <span>Работает на Safari, Chrome, Firefox и через мобильный интернет</span>
         </button>
         <button id="mode-local" class="mode-option ${isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${isLocal}">
           <strong>Один телефон на столе</strong>
@@ -610,26 +838,47 @@ function renderHome() {
 
   document.getElementById('tab-join')?.addEventListener('click', () => {
     ui.homeTab = 'join';
+    ui.homeError = null;
+    ui.canReclaimName = false;
     render();
   });
   document.getElementById('tab-create')?.addEventListener('click', () => {
     ui.homeTab = 'create';
+    ui.homeError = null;
+    ui.canReclaimName = false;
     render();
   });
   document.getElementById('mode-p2p')?.addEventListener('click', () => {
     ui.preferredMode = 'p2p';
+    ui.homeError = null;
+    ui.canReclaimName = false;
     render();
   });
   document.getElementById('mode-local')?.addEventListener('click', () => {
     ui.preferredMode = 'local';
+    ui.homeError = null;
+    ui.canReclaimName = false;
     render();
   });
   document.getElementById('input-name')?.addEventListener('input', (e) => {
     ui.playerName = e.target.value;
+    if (ui.homeError) {
+      ui.homeError = null;
+      ui.canReclaimName = false;
+      document.querySelector('.form-error')?.remove();
+    }
   });
   document.getElementById('input-code')?.addEventListener('input', (e) => {
     ui.joinCode = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     e.target.value = ui.joinCode;
+    if (ui.homeError) {
+      ui.homeError = null;
+      ui.canReclaimName = false;
+      document.querySelector('.form-error')?.remove();
+    }
+  });
+  document.getElementById('btn-reclaim-seat')?.addEventListener('click', () => {
+    handleJoinRoom(null, true);
   });
   document.getElementById('home-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -642,12 +891,7 @@ function renderHome() {
 function renderTopbar(contextText) {
   const undoCount = ui.room?.history?.length || 0;
   const st = ui.connStatus || {};
-  const dotClass =
-    st.state === 'connected'
-      ? 'dot-ok'
-      : st.state === 'reconnecting' || st.state === 'connecting'
-        ? 'dot-warn'
-        : 'dot-off';
+  const dotClass = getDotClass(st);
 
   return `
     <header class="topbar">
@@ -658,13 +902,15 @@ function renderTopbar(contextText) {
           ${!isLocalMode() ? icon('qr', 'icon-sm') : ''}
         </button>
         <span class="topbar-context">${escapeHtml(contextText)}</span>
-        ${
-          st.state === 'reconnecting'
-            ? '<span class="reconn-badge">Связь…</span>'
-            : ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0
-              ? `<span class="peers-badge tabular">+${st.peersOnline}</span>`
-              : ''
-        }
+        <span id="topbar-conn-slot">
+          ${
+            st.state === 'reconnecting'
+              ? '<button id="btn-reconn-badge" type="button" class="reconn-badge" title="Нажмите, чтобы переподключиться">Связь…</button>'
+              : ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0
+                ? `<span class="peers-badge tabular">+${st.peersOnline}</span>`
+                : ''
+          }
+        </span>
       </div>
       <div class="topbar-actions">
         ${
@@ -675,6 +921,9 @@ function renderTopbar(contextText) {
                </button>`
             : ''
         }
+        <button id="btn-top-sound" class="icon-btn" title="${ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода'}" aria-label="${ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода'}">
+          ${icon(ui.soundEnabled ? 'volume' : 'volumeOff')}
+        </button>
         <button id="btn-top-log" class="icon-btn" title="История стола" aria-label="История стола">${icon('log')}</button>
         <button id="btn-top-settings" class="icon-btn" title="Настройки стола" aria-label="Настройки стола">${icon('settings')}</button>
       </div>
@@ -718,8 +967,24 @@ function bindTopbarEvents() {
     ui.activeModal = 'qr';
     renderModal();
   });
+  document.getElementById('btn-reconn-badge')?.addEventListener('click', handleReconnectNow);
   document.getElementById('btn-top-undo')?.addEventListener('click', () => {
     dispatchCmd('undo', {}, 'Последний шаг отменён');
+  });
+  document.getElementById('btn-top-sound')?.addEventListener('click', () => {
+    ui.soundEnabled = !ui.soundEnabled;
+    safeSet(SOUND_KEY, ui.soundEnabled ? '1' : '0');
+    if (ui.soundEnabled) {
+      unlockAudio();
+      playStreetCue();
+    }
+    const btn = document.getElementById('btn-top-sound');
+    if (btn) {
+      const label = ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода';
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.innerHTML = icon(ui.soundEnabled ? 'volume' : 'volumeOff');
+    }
   });
   document.getElementById('btn-top-log')?.addEventListener('click', () => {
     ui.activeModal = 'log';
@@ -842,7 +1107,30 @@ function renderLobby() {
             </button>
           </div>
         `
-            : ''
+            : host
+              ? `
+          <details class="add-manual-disclosure">
+            <summary>
+              <span>+ Добавить игрока без телефона</span>
+              ${icon('chevronDown', 'disclosure-chevron icon-sm')}
+            </summary>
+            <div class="add-local-row">
+              <input
+                id="input-manual-player"
+                class="input input-sm"
+                type="text"
+                maxlength="20"
+                placeholder="Имя игрока"
+                value="${escapeHtml(ui.manualAddName)}"
+              />
+              <button id="btn-add-manual-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>
+                ${icon('plus', 'icon-sm')}
+                <span>Добавить</span>
+              </button>
+            </div>
+          </details>
+        `
+              : ''
         }
       </div>
     </section>
@@ -880,6 +1168,16 @@ function renderLobby() {
     }
   });
   document.getElementById('btn-add-local-player')?.addEventListener('click', () => handleAddLocalPlayer());
+  document.getElementById('input-manual-player')?.addEventListener('input', (e) => {
+    ui.manualAddName = e.target.value;
+  });
+  document.getElementById('input-manual-player')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddManualOnlinePlayer();
+    }
+  });
+  document.getElementById('btn-add-manual-player')?.addEventListener('click', handleAddManualOnlinePlayer);
   document.getElementById('btn-start-game')?.addEventListener('click', () => {
     dispatchCmd('start_hand');
   });
@@ -912,8 +1210,7 @@ function renderStreetRail(state) {
   return `
     <div class="street-rail" aria-label="Этап торговли">
       ${STREETS.map((streetKey, idx) => {
-        const cls =
-          idx < activeIdx ? 'is-done' : idx === activeIdx ? 'is-active' : '';
+        const cls = idx < activeIdx ? 'is-done' : idx === activeIdx ? 'is-active' : '';
         return `<span class="street-step ${cls}">${STREET_LABELS[streetKey]}</span>`;
       }).join('')}
     </div>
@@ -1028,6 +1325,8 @@ function renderPlayerRow(p, idx, state, uid) {
   const isBB = p.uid === state.bbUid && state.phase !== 'lobby';
   const pen = state.pendingPenalties?.[p.uid] || null;
   const safeReached = (p.alcoholPortions || 0) >= ALCOHOL_PORTION_LIMIT;
+  const didCheck =
+    state.phase === 'betting' && p.inHand && !p.folded && !p.allIn && p.actedThisRound && p.roundBet === 0;
 
   const rowClasses = [
     'seat-row',
@@ -1041,7 +1340,9 @@ function renderPlayerRow(p, idx, state, uid) {
 
   const metaParts = [];
   if (p.roundBet > 0) {
-    metaParts.push(`<span class="bet-badge tabular">Ставка ${p.roundBet}</span>`);
+    const checkMark =
+      state.phase === 'betting' && p.actedThisRound ? `${icon('check', 'icon-xs')} ` : '';
+    metaParts.push(`<span class="bet-badge tabular">${checkMark}Ставка ${p.roundBet}</span>`);
   }
   if ((p.alcoholPortions || 0) > 0) {
     metaParts.push(
@@ -1073,6 +1374,7 @@ function renderPlayerRow(p, idx, state, uid) {
           ${p.isHost ? '<span class="seat-host-tag">вед.</span>' : ''}
           ${isSB ? '<span class="badge badge-blind">МБ</span>' : ''}
           ${isBB ? '<span class="badge badge-bb">ББ</span>' : ''}
+          ${didCheck ? '<span class="badge badge-check">Чек</span>' : ''}
           ${p.allIn && !p.folded && state.phase !== 'hand_over' ? '<span class="badge badge-allin">Ва-банк</span>' : ''}
           ${p.folded && state.phase !== 'hand_over' ? `<span class="badge badge-fold">${p.inHand ? 'Пас' : 'Ждёт'}</span>` : ''}
           ${
@@ -1129,6 +1431,16 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
       `
       : '';
 
+    const selfBar =
+      !actingAsProxy && actor
+        ? `
+        <div class="dock-self-bar tabular">
+          <span>Твой стек: <strong>${actor.chips}</strong></span>
+          <span>${opts.canCheck ? 'Можно чек' : opts.canCall ? `До кола: <strong>${opts.callAmount}</strong>` : ''}</span>
+        </div>
+      `
+        : '';
+
     if (ui.raiseOpen && opts.canRaise) {
       return `
         ${proxyBanner}
@@ -1181,19 +1493,23 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
           opts.isCallAllIn ? `Колл ${opts.callAmount} · Ва-банк` : `Колл ${opts.callAmount}`
         }</button>`;
 
+    const allInClass = ui.allInArmed ? 'btn btn-danger btn-armed tabular' : 'btn btn-danger tabular';
+    const allInText = ui.allInArmed ? `Подтвердить · ${opts.allInAmount}` : `Ва-банк (${opts.allInAmount})`;
+
     // Right slot: Raise when allowed, All-in when player can shove but not min-raise,
     // or omitted when Call itself is already an all-in (prevents duplicate button!)
     let rightBtn = '';
     if (opts.canRaise) {
       rightBtn = `<button id="btn-act-raise" class="btn btn-primary" ${ui.busy ? 'disabled' : ''}>${raiseBtnLabel}</button>`;
     } else if (!opts.isCallAllIn && opts.canAllIn) {
-      rightBtn = `<button id="btn-act-allin" class="btn btn-danger tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк (${opts.allInAmount})</button>`;
+      rightBtn = `<button id="btn-act-allin" class="${allInClass}" ${ui.busy ? 'disabled' : ''}>${allInText}</button>`;
     }
 
     const primaryRowClass = rightBtn ? 'bet-primary-row' : 'bet-primary-row two-col';
 
     return `
       ${proxyBanner}
+      ${selfBar}
       <div class="${primaryRowClass}">
         <button id="btn-act-fold" class="btn btn-secondary" ${!opts.canFold || ui.busy ? 'disabled' : ''}>Пас</button>
         ${middleBtn}
@@ -1202,7 +1518,11 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
 
       ${
         opts.canRaise && opts.canAllIn
-          ? `<button id="btn-act-allin" class="btn btn-danger-outline btn-full tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк · ${opts.allInAmount}</button>`
+          ? `<button id="btn-act-allin" class="${
+              ui.allInArmed ? 'btn btn-danger btn-full btn-armed tabular' : 'btn btn-danger-outline btn-full tabular'
+            }" ${ui.busy ? 'disabled' : ''}>${
+              ui.allInArmed ? `Подтвердить ва-банк · ${opts.allInAmount}` : `Ва-банк · ${opts.allInAmount}`
+            }</button>`
           : ''
       }
     `;
@@ -1221,6 +1541,15 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
     const allPotsSelected = state.pots.every(
       (pot) => ui.showdownSelection[pot.id] && ui.showdownSelection[pot.id].size > 0
     );
+
+    let confirmLabel = 'Присудить банк';
+    if (allPotsSelected && state.pots.length === 1) {
+      const pot = state.pots[0];
+      const names = Array.from(ui.showdownSelection[pot.id])
+        .map((id) => state.players.find((x) => x.uid === id)?.name || 'Игрок')
+        .join(', ');
+      confirmLabel = `Отдать ${pot.amount} → ${names}`;
+    }
 
     return `
       <div class="showdown-panel">
@@ -1259,7 +1588,7 @@ function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveAct
       <div class="dock-row">
         <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>
         <button id="btn-confirm-showdown" class="btn btn-primary" ${!allPotsSelected || ui.busy ? 'disabled' : ''}>
-          Присудить банк
+          ${escapeHtml(confirmLabel)}
         </button>
       </div>
     `;
@@ -1347,6 +1676,7 @@ function bindTableEvents(state, opts, actingAsProxy) {
     render();
   });
   document.getElementById('btn-host-proxy-close')?.addEventListener('click', () => {
+    clearAllInArm();
     ui.hostProxyOpen = false;
     ui.raiseOpen = false;
     render();
@@ -1356,9 +1686,25 @@ function bindTableEvents(state, opts, actingAsProxy) {
   document.getElementById('btn-act-fold')?.addEventListener('click', () => handleBetAction('fold', null, actingAsProxy));
   document.getElementById('btn-act-check')?.addEventListener('click', () => handleBetAction('check', null, actingAsProxy));
   document.getElementById('btn-act-call')?.addEventListener('click', () => handleBetAction('call', null, actingAsProxy));
-  document.getElementById('btn-act-allin')?.addEventListener('click', () => handleBetAction('all_in', null, actingAsProxy));
+
+  // 2-tap safe Ва-банк guard prevents accidental thumb shoves
+  document.getElementById('btn-act-allin')?.addEventListener('click', () => {
+    unlockAudio();
+    if (!ui.allInArmed) {
+      ui.allInArmed = true;
+      if (ui.allInArmTimer) clearTimeout(ui.allInArmTimer);
+      ui.allInArmTimer = setTimeout(() => {
+        ui.allInArmed = false;
+        if (ui.room?.state?.phase === 'betting') render();
+      }, 3500);
+      render();
+      return;
+    }
+    handleBetAction('all_in', null, actingAsProxy);
+  });
 
   document.getElementById('btn-act-raise')?.addEventListener('click', () => {
+    clearAllInArm();
     ui.raiseOpen = !ui.raiseOpen;
     if (ui.raiseOpen) {
       ui.raiseValue = opts.minRaiseTo;
@@ -1431,6 +1777,12 @@ function bindTableEvents(state, opts, actingAsProxy) {
 
 // ==================== MODALS ====================
 
+function getModalKey(m) {
+  if (!m) return null;
+  if (typeof m === 'string') return m;
+  return `${m.type}:${m.targetUid}`;
+}
+
 function closeModal() {
   if (ui.activeModal && typeof ui.activeModal === 'object' && ui.activeModal.type === 'penalty' && ui.room) {
     const pen = ui.room.state.pendingPenalties?.[ui.activeModal.targetUid];
@@ -1439,6 +1791,7 @@ function closeModal() {
     }
   }
   ui.activeModal = null;
+  ui.renderedModalKey = null;
   renderModal();
 }
 
@@ -1447,8 +1800,12 @@ function renderModal() {
     modalRootEl.classList.add('hidden');
     modalRootEl.setAttribute('aria-hidden', 'true');
     modalRootEl.innerHTML = '';
+    ui.renderedModalKey = null;
     return;
   }
+
+  const nextKey = getModalKey(ui.activeModal);
+  const alreadyOpenSame = nextKey === ui.renderedModalKey && modalRootEl.querySelector('.modal-sheet');
 
   modalRootEl.classList.remove('hidden');
   modalRootEl.setAttribute('aria-hidden', 'false');
@@ -1505,12 +1862,12 @@ function renderModal() {
       ${
         ui.backend?.mode === 'p2p'
           ? `
-        <div class="p2p-status-box">
-          ${
-            host
-              ? `Ваш телефон держит комнату <strong>${escapeHtml(ui.room.code)}</strong> (подключено друзей: ${ui.connStatus.peersOnline || 0}).${ui.connStatus.wakeLocked ? ' Экран не гаснет автоматически.' : ''}`
-              : `Подключено напрямую к телефону ведущего (${escapeHtml(ui.connStatus.label || 'онлайн')}).`
-          }
+        <div class="p2p-status-block">
+          <div id="p2p-status-box" class="p2p-status-box">${getP2pStatusHtml()}</div>
+          <button id="btn-reconnect-now" type="button" class="btn btn-sm btn-secondary">
+            ${icon('refresh', 'icon-sm')}
+            <span>Переподключиться</span>
+          </button>
         </div>
       `
           : ''
@@ -1549,6 +1906,11 @@ function renderModal() {
               <div class="seat-controls">
                 <button class="mini-btn" data-set-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Поднять ${escapeHtml(p.name)} выше">${icon('chevronUp', 'icon-sm')}</button>
                 <button class="mini-btn" data-set-down="${escapeHtml(p.uid)}" ${idx === ui.room.state.players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Опустить ${escapeHtml(p.name)} ниже">${icon('chevronDown', 'icon-sm')}</button>
+                ${
+                  p.uid !== myUid()
+                    ? `<button class="mini-btn danger" data-set-remove="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''} aria-label="Удалить ${escapeHtml(p.name)}">${icon('close', 'icon-sm')}</button>`
+                    : '<span class="mini-btn-spacer" aria-hidden="true"></span>'
+                }
               </div>
             </div>
           `
@@ -1594,6 +1956,7 @@ function renderModal() {
     const pl = ui.room.state.players.find((x) => x.uid === targetUid);
     if (!pen || !pl) {
       ui.activeModal = null;
+      ui.renderedModalKey = null;
       renderModal();
       return;
     }
@@ -1680,21 +2043,28 @@ function renderModal() {
     `;
   }
 
-  modalRootEl.innerHTML = `
-    <div id="modal-backdrop" class="modal-backdrop">
-      <div class="modal-sheet">
-        <div class="sheet-handle" aria-hidden="true"></div>
-        ${content}
+  // Update existing sheet body in-place when same modal stays open (prevents animation bounce!)
+  if (alreadyOpenSame) {
+    alreadyOpenSame.innerHTML = `<div class="sheet-handle" aria-hidden="true"></div>${content}`;
+  } else {
+    modalRootEl.innerHTML = `
+      <div id="modal-backdrop" class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          ${content}
+        </div>
       </div>
-    </div>
-  `;
+    `;
+    document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    });
+  }
+
+  ui.renderedModalKey = nextKey;
 
   document.getElementById('modal-close')?.addEventListener('click', closeModal);
-  document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
-    if (e.target.id === 'modal-backdrop') closeModal();
-  });
-
   document.getElementById('btn-modal-copy')?.addEventListener('click', handleCopyInvite);
+  document.getElementById('btn-reconnect-now')?.addEventListener('click', handleReconnectNow);
 
   document.querySelectorAll('[data-transfer-host]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1712,6 +2082,12 @@ function renderModal() {
   document.querySelectorAll('[data-set-down]').forEach((btn) => {
     btn.addEventListener('click', () => {
       dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-set-down'), direction: 1 });
+    });
+  });
+
+  document.querySelectorAll('[data-set-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dispatchCmd('remove_player', { targetUid: btn.getAttribute('data-set-remove') });
     });
   });
 
@@ -1741,6 +2117,7 @@ function renderModal() {
       const targetUid = ui.activeModal.targetUid;
       await dispatchCmd('resolve_penalty', { targetUid, choice });
       ui.activeModal = null;
+      ui.renderedModalKey = null;
       renderModal();
     });
   });
@@ -1767,6 +2144,9 @@ function boot() {
       closeModal();
     }
   });
+
+  // Unlock Web Audio on first user tap (iOS Safari requirement)
+  window.addEventListener('pointerdown', unlockAudio, { once: true, passive: true });
 
   render();
 }

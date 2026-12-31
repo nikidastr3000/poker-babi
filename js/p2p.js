@@ -1,39 +1,73 @@
-import { createRoomData, generateRoomCode, normalizeRoom } from './engine.js';
+import {
+  createRoomData,
+  generateRoomCode,
+  normalizeRoom,
+  rebindPlayerUid
+} from './engine.js';
 import { executeRoomCommand } from './commands.js';
+import { MqttWsClient } from './mqtt-ws.js';
 
-const PEERJS_CDNS = [
-  'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js',
-  'https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js',
-  'https://unpkg.com/peerjs@1/dist/peerjs.min.js'
+export const RELAY_BROKERS = [
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt'
 ];
 
-const PEER_PREFIX = 'poker-babi-v1-';
+const TOPIC_PREFIX = 'pbabi/v2/r/';
 const P2P_UID_KEY = 'poker_babi_p2p_uid_v1';
 const HOST_ROOM_PREFIX = 'poker_babi_host_room_v1_';
+const PRESENCE_INTERVAL_MS = 15000;
+const PRESENCE_STALE_MS = 35000;
+const RECLAIM_ACTIVE_WINDOW_MS = 12000;
+const MAX_SEEN_REQS = 120;
 
-const PEER_OPTIONS = {
-  debug: 1,
-  pingInterval: 5000,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' }
-    ]
+// In-memory fallback for Safari Private Mode & restricted Telegram/WhatsApp WebViews
+const memoryStore = new Map();
+
+function safeGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return memoryStore.has(key) ? memoryStore.get(key) : null;
   }
-};
+}
 
-let peerJsLoaderPromise = null;
+function safeSet(key, val) {
+  try {
+    localStorage.setItem(key, String(val));
+  } catch {
+    memoryStore.set(key, String(val));
+  }
+}
+
+function safeRemove(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    memoryStore.delete(key);
+  }
+}
 
 function sanitize(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+function randomId(prefix = 'id', len = 8) {
+  return `${prefix}_${Math.random().toString(36).slice(2, 2 + len)}`;
+}
+
+export function stripHistoryForBroadcast(room) {
+  if (!room) return null;
+  const copy = sanitize(room);
+  copy.historyCount = Array.isArray(room.history) ? room.history.length : room.historyCount || 0;
+  copy.history = [];
+  return copy;
+}
+
 export function getOrCreateP2PUid() {
-  let uid = localStorage.getItem(P2P_UID_KEY);
+  let uid = safeGet(P2P_UID_KEY);
   if (!uid) {
     uid = 'u_' + Math.random().toString(36).slice(2, 11) + Date.now().toString(36).slice(-3);
-    localStorage.setItem(P2P_UID_KEY, uid);
+    safeSet(P2P_UID_KEY, uid);
   }
   return uid;
 }
@@ -41,7 +75,7 @@ export function getOrCreateP2PUid() {
 export function getSavedHostRoom(code) {
   if (!code) return null;
   try {
-    const raw = localStorage.getItem(HOST_ROOM_PREFIX + code.toUpperCase());
+    const raw = safeGet(HOST_ROOM_PREFIX + code.toUpperCase());
     return raw ? normalizeRoom(JSON.parse(raw)) : null;
   } catch {
     return null;
@@ -50,7 +84,7 @@ export function getSavedHostRoom(code) {
 
 function saveHostRoom(code, room) {
   try {
-    localStorage.setItem(HOST_ROOM_PREFIX + code.toUpperCase(), JSON.stringify(sanitize(room)));
+    safeSet(HOST_ROOM_PREFIX + code.toUpperCase(), JSON.stringify(sanitize(room)));
   } catch {
     // ignore quota errors
   }
@@ -58,94 +92,72 @@ function saveHostRoom(code, room) {
 
 export function clearSavedHostRoom(code) {
   if (!code) return;
-  try {
-    localStorage.removeItem(HOST_ROOM_PREFIX + code.toUpperCase());
-  } catch {
-    // ignore
-  }
+  safeRemove(HOST_ROOM_PREFIX + code.toUpperCase());
 }
 
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src;
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => {
-      s.remove();
-      reject(new Error(`Не удалось загрузить ${src}`));
-    };
-    document.head.appendChild(s);
-  });
+function roomTopics(code, uid = null) {
+  const base = `${TOPIC_PREFIX}${code.toUpperCase()}`;
+  return {
+    state: `${base}/state`,
+    cmd: `${base}/cmd`,
+    presence: `${base}/presence`,
+    ackPrefix: `${base}/ack/`,
+    myAck: uid ? `${base}/ack/${uid}` : null
+  };
 }
 
-async function loadPeerJs() {
-  if (typeof window !== 'undefined' && typeof window.Peer === 'function') {
-    return window.Peer;
-  }
-  if (!peerJsLoaderPromise) {
-    peerJsLoaderPromise = (async () => {
-      let lastErr = null;
-      for (const url of PEERJS_CDNS) {
-        try {
-          await loadScript(url);
-          if (typeof window.Peer === 'function') return window.Peer;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      peerJsLoaderPromise = null;
-      throw lastErr || new Error('Не удалось загрузить модуль P2P-связи (проверьте интернет)');
-    })();
-  }
-  return peerJsLoaderPromise;
-}
-
-function peerIdForRoom(code) {
-  return PEER_PREFIX + code.toUpperCase();
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+function makeReclaimError(message) {
+  const err = new Error(message);
+  err.code = 'NAME_IN_USE';
+  return err;
 }
 
 /**
- * Host-authoritative WebRTC P2P backend using PeerJS.
- * - Host phone holds the authoritative room state in memory + localStorage.
- * - Friends connect directly to the host phone by 4-char room code.
- * - Zero Firebase, zero accounts, zero configuration.
+ * Zero-setup, cross-browser multiplayer backend using active-active dual MQTT-over-WSS relays.
+ * - Eliminates WebRTC STUN/CGNAT/TURN failures on 4G/5G cellular, iCloud Private Relay, VPNs, and WebViews.
+ * - Host phone remains authoritative (saves full room + Undo history locally).
+ * - Deduplicates commands arriving over both brokers via `seenReqIds`.
+ * - Broadcasts compact state with `history` stripped for instant mobile responsiveness.
  */
 export class P2PBackend {
-  constructor() {
+  constructor(options = {}) {
     this.mode = 'p2p';
-    this.uid = getOrCreateP2PUid();
+    this.brokers = Array.isArray(options.brokers) && options.brokers.length > 0
+      ? options.brokers.slice()
+      : RELAY_BROKERS.slice();
+    this.WebSocketCtor = options.WebSocketCtor || globalThis.WebSocket;
+    this.uid = options.uid || getOrCreateP2PUid();
     this.role = null; // 'host' | 'guest'
     this.roomCode = null;
+    this.roomId = null;
     this.room = null;
-    this.peer = null;
     this.destroyed = false;
 
+    // Active-active broker slots: url -> { url, client, open, retryCount, retryTimer, connecting }
+    this.brokerSlots = new Map();
+
     // Host fields
-    this.guestConns = new Map(); // peerId -> { conn, uid }
+    this.seenReqIds = new Map(); // reqId -> ackObj
+    this.guestLastSeen = new Map(); // uid -> timestamp
+    this.presencePruneTimer = null;
     this.wakeLock = null;
 
     // Guest fields
-    this.hostConn = null;
     this.guestName = '';
-    this.pendingReqs = new Map(); // reqId -> { resolve, reject, timer }
-    this.reconnectTimer = null;
-    this.reconnectAttempts = 0;
-    this.heartbeatTimer = null;
+    this.pendingReqs = new Map(); // reqId -> { resolve, reject, timer, retryTimers }
+    this.presenceTimer = null;
+    this.lastRoomUpdatedAt = 0;
 
     // Listeners
     this.stateCb = null;
     this.statusCb = null;
     this.closedCb = null;
-    this.status = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false };
+    this.status = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false, brokersOnline: 0 };
 
     this._onVisibilityChange = this._handleVisibilityChange.bind(this);
     this._onOnline = this._handleOnline.bind(this);
     this._onBeforeUnload = this._handleBeforeUnload.bind(this);
+    this._listenersAttached = false;
   }
 
   getUid() {
@@ -169,25 +181,39 @@ export class P2PBackend {
   }
 
   _setStatus(patch) {
-    this.status = { ...this.status, ...patch };
-    if (this.statusCb) this.statusCb(this.getStatus());
+    const next = { ...this.status, ...patch };
+    const changed =
+      next.state !== this.status.state ||
+      next.label !== this.status.label ||
+      next.peersOnline !== this.status.peersOnline ||
+      next.wakeLocked !== this.status.wakeLocked ||
+      next.brokersOnline !== this.status.brokersOnline;
+    this.status = next;
+    if (changed && this.statusCb) this.statusCb(this.getStatus());
   }
 
   _emitState(room) {
     this.room = room ? normalizeRoom(room) : null;
+    if (this.room && typeof this.room.updatedAt === 'number') {
+      this.lastRoomUpdatedAt = Math.max(this.lastRoomUpdatedAt, this.room.updatedAt);
+    }
     if (this.stateCb) this.stateCb(this.room);
   }
 
   _attachWindowListeners() {
+    if (this._listenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return;
     document.addEventListener('visibilitychange', this._onVisibilityChange);
     window.addEventListener('online', this._onOnline);
     window.addEventListener('beforeunload', this._onBeforeUnload);
+    this._listenersAttached = true;
   }
 
   _detachWindowListeners() {
+    if (!this._listenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return;
     document.removeEventListener('visibilitychange', this._onVisibilityChange);
     window.removeEventListener('online', this._onOnline);
     window.removeEventListener('beforeunload', this._onBeforeUnload);
+    this._listenersAttached = false;
   }
 
   _handleBeforeUnload() {
@@ -197,7 +223,9 @@ export class P2PBackend {
   }
 
   async _acquireWakeLock() {
-    if (!navigator.wakeLock || document.visibilityState !== 'visible') return;
+    if (typeof navigator === 'undefined' || !navigator.wakeLock || typeof document === 'undefined' || document.visibilityState !== 'visible') {
+      return;
+    }
     try {
       this.wakeLock = await navigator.wakeLock.request('screen');
       this._setStatus({ wakeLocked: true });
@@ -221,82 +249,312 @@ export class P2PBackend {
     }
   }
 
-  async _handleVisibilityChange() {
-    if (this.destroyed || document.visibilityState !== 'visible') return;
+  _handleVisibilityChange() {
+    if (this.destroyed || typeof document === 'undefined' || document.visibilityState !== 'visible') return;
     if (this.role === 'host') {
       this._acquireWakeLock();
-      if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-        try {
-          this.peer.reconnect();
-        } catch {
-          // ignore
-        }
-      } else if ((!this.peer || this.peer.destroyed) && this.roomCode) {
-        try {
-          const Peer = await loadPeerJs();
-          this.peer = await this._openPeer(Peer, peerIdForRoom(this.roomCode), 8000);
-          this._setupHostPeerHandlers();
-          this._updateHostPeerCount();
-        } catch {
-          this._setStatus({ state: 'reconnecting', label: 'Переподключаем стол…' });
-        }
-      }
-    } else if (this.role === 'guest') {
-      if (!this.hostConn || !this.hostConn.open) {
-        this._scheduleGuestReconnect(150);
-      }
+    }
+    this._ensureAllBrokersConnected(true);
+    if (this.role === 'guest' && this._openBrokerCount() > 0) {
+      this._publishPresence();
     }
   }
 
   _handleOnline() {
     if (this.destroyed) return;
-    if (this.role === 'host' && this.peer && this.peer.disconnected && !this.peer.destroyed) {
+    this._ensureAllBrokersConnected(true);
+  }
+
+  async reconnectNow() {
+    if (this.destroyed || !this.roomCode) return;
+    this._setStatus({ state: 'reconnecting', label: 'Переподключаемся…' });
+    for (const slot of this.brokerSlots.values()) {
+      if (slot.retryTimer) {
+        clearTimeout(slot.retryTimer);
+        slot.retryTimer = null;
+      }
+      slot.retryCount = 0;
+      if (!slot.open && !slot.connecting) {
+        this._connectBrokerSlot(slot);
+      }
+    }
+    await this._waitForAnyOpenBroker(6000);
+    if (this.role === 'host' && this.room) {
+      this._broadcastState();
+    } else if (this.role === 'guest') {
+      this._publishPresence();
       try {
-        this.peer.reconnect();
+        const room = await this._sendGuestHello({ forceReclaim: false, timeoutMs: 6000 });
+        this._emitState(room);
+      } catch {
+        // leave current state visible while background retries continue
+      }
+    }
+  }
+
+  // ==================== BROKER POOL MANAGEMENT ====================
+
+  _openBrokerCount() {
+    let n = 0;
+    for (const slot of this.brokerSlots.values()) {
+      if (slot.open && slot.client?.isOpen) n++;
+    }
+    return n;
+  }
+
+  _initBrokerSlots() {
+    this.brokerSlots.clear();
+    for (const url of this.brokers) {
+      this.brokerSlots.set(url, {
+        url,
+        client: null,
+        open: false,
+        connecting: false,
+        retryCount: 0,
+        retryTimer: null
+      });
+    }
+  }
+
+  _topicsForCurrentRole() {
+    const t = roomTopics(this.roomCode, this.uid);
+    if (this.role === 'host') {
+      return [t.cmd, t.presence];
+    }
+    return [t.state, t.myAck];
+  }
+
+  _connectBrokerSlot(slot) {
+    if (this.destroyed || slot.connecting || slot.open) return Promise.reject(new Error('skipped'));
+    slot.connecting = true;
+
+    if (slot.client) {
+      try {
+        slot.client.close();
       } catch {
         // ignore
       }
-    } else if (this.role === 'guest' && (!this.hostConn || !this.hostConn.open)) {
-      this._scheduleGuestReconnect(300);
+      slot.client = null;
     }
+
+    const clientId = `${this.role === 'host' ? 'h' : 'g'}_${this.roomCode}_${this.uid.slice(-6)}_${Math.random().toString(36).slice(2, 6)}`;
+    const client = new MqttWsClient(slot.url, {
+      clientId,
+      WebSocketCtor: this.WebSocketCtor,
+      onMessage: (topic, payload) => {
+        if (this.destroyed) return;
+        this._handleRelayMessage(topic, payload);
+      },
+      onClose: () => {
+        if (slot.client !== client) return;
+        slot.open = false;
+        slot.connecting = false;
+        slot.client = null;
+        this._updateConnectionStatus();
+        if (!this.destroyed) {
+          this._scheduleBrokerReconnect(slot);
+        }
+      }
+    });
+
+    slot.client = client;
+
+    return client
+      .connect(7000)
+      .then(() => client.subscribe(this._topicsForCurrentRole(), 5000))
+      .then(() => {
+        if (this.destroyed || slot.client !== client) {
+          client.close();
+          throw new Error('destroyed');
+        }
+        slot.open = true;
+        slot.connecting = false;
+        slot.retryCount = 0;
+
+        // Re-sync immediately when a broker comes online
+        if (this.role === 'host' && this.room) {
+          this._publishStateToClient(client);
+        } else if (this.role === 'guest') {
+          this._publishPresenceToClient(client);
+        }
+
+        this._updateConnectionStatus();
+        return slot;
+      })
+      .catch((err) => {
+        if (slot.client === client) {
+          client.close();
+          slot.client = null;
+        }
+        slot.open = false;
+        slot.connecting = false;
+        this._updateConnectionStatus();
+        if (!this.destroyed) {
+          this._scheduleBrokerReconnect(slot);
+        }
+        throw err;
+      });
+  }
+
+  _scheduleBrokerReconnect(slot) {
+    if (this.destroyed || slot.retryTimer || slot.open) return;
+    const delay = Math.min(6000, 1200 * Math.pow(1.6, Math.min(slot.retryCount, 4)));
+    slot.retryCount++;
+    slot.retryTimer = setTimeout(() => {
+      slot.retryTimer = null;
+      if (!this.destroyed && !slot.open && !slot.connecting) {
+        this._connectBrokerSlot(slot).catch(() => {
+          // retry already scheduled in catch
+        });
+      }
+    }, delay);
+  }
+
+  _ensureAllBrokersConnected(immediate = false) {
+    for (const slot of this.brokerSlots.values()) {
+      if (!slot.open && !slot.connecting) {
+        if (immediate && slot.retryTimer) {
+          clearTimeout(slot.retryTimer);
+          slot.retryTimer = null;
+          slot.retryCount = 0;
+        }
+        if (!slot.retryTimer) {
+          this._connectBrokerSlot(slot).catch(() => {
+            // retry scheduled automatically
+          });
+        }
+      }
+    }
+  }
+
+  async _connectFirstAvailableBroker(timeoutMs = 10000) {
+    const slots = Array.from(this.brokerSlots.values());
+    if (slots.length === 0) {
+      throw new Error('Не настроены серверы подключения');
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let failed = 0;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Не удалось подключиться к серверу стола — проверьте интернет и попробуйте снова'));
+      }, timeoutMs);
+
+      for (const slot of slots) {
+        this._connectBrokerSlot(slot)
+          .then((openedSlot) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(openedSlot);
+          })
+          .catch(() => {
+            failed++;
+            if (!settled && failed === slots.length) {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error('Сервер стола недоступен — проверьте интернет (или выберите режим «Один телефон»)'));
+            }
+          });
+      }
+    });
+  }
+
+  _waitForAnyOpenBroker(timeoutMs = 3500) {
+    if (this._openBrokerCount() > 0) return Promise.resolve();
+    this._ensureAllBrokersConnected(true);
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const iv = setInterval(() => {
+        if (this.destroyed || this._openBrokerCount() > 0 || Date.now() - start >= timeoutMs) {
+          clearInterval(iv);
+          resolve();
+        }
+      }, 150);
+    });
+  }
+
+  _publishAll(topic, payloadStr, opts = {}) {
+    let sent = 0;
+    for (const slot of this.brokerSlots.values()) {
+      if (slot.open && slot.client?.publish(topic, payloadStr, opts)) {
+        sent++;
+      }
+    }
+    return sent;
+  }
+
+  _updateConnectionStatus() {
+    const online = this._openBrokerCount();
+    if (this.destroyed) return;
+
+    if (online === 0) {
+      if (this.room) {
+        this._setStatus({ state: 'reconnecting', label: 'Переподключаемся…', brokersOnline: 0 });
+      }
+      return;
+    }
+
+    if (this.role === 'host') {
+      const peersOnline = this._countOnlineGuests();
+      const label = peersOnline > 0 ? `Онлайн: +${peersOnline}` : 'Стол открыт';
+      this._setStatus({ state: 'connected', label, peersOnline, brokersOnline: online });
+    } else if (this.role === 'guest') {
+      this._setStatus({ state: 'connected', label: 'Подключено', brokersOnline: online });
+    }
+  }
+
+  _countOnlineGuests() {
+    const now = Date.now();
+    let count = 0;
+    for (const [uid, ts] of this.guestLastSeen.entries()) {
+      if (now - ts > PRESENCE_STALE_MS) {
+        this.guestLastSeen.delete(uid);
+      } else if (uid !== this.uid) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  _startHostPresencePruner() {
+    if (this.presencePruneTimer) clearInterval(this.presencePruneTimer);
+    this.presencePruneTimer = setInterval(() => {
+      if (this.destroyed || this.role !== 'host') return;
+      this._updateConnectionStatus();
+    }, 10000);
   }
 
   // ==================== HOST LIFECYCLE ====================
 
   async createRoom(hostName) {
-    const Peer = await loadPeerJs();
     this.role = 'host';
+    this.roomCode = generateRoomCode();
+    this.roomId = randomId('rm', 10);
+    this.room = createRoomData(this.roomCode, this.uid, hostName);
+    this.lastRoomUpdatedAt = this.room.updatedAt;
+    saveHostRoom(this.roomCode, this.room);
+
     this._setStatus({ state: 'connecting', label: 'Открываем стол…', peersOnline: 0 });
-
-    let code = null;
-    let peer = null;
-
-    for (let attempt = 0; attempt < 6; attempt++) {
-      const candidate = generateRoomCode();
-      try {
-        peer = await this._openPeer(Peer, peerIdForRoom(candidate), 10000);
-        code = candidate;
-        break;
-      } catch (err) {
-        if (err?.peerType === 'unavailable-id') continue;
-        throw err;
-      }
-    }
-
-    if (!peer || !code) {
-      throw new Error('Не удалось открыть комнату — попробуйте ещё раз');
-    }
-
-    this.roomCode = code;
-    this.peer = peer;
-    const room = createRoomData(code, this.uid, hostName);
-    saveHostRoom(code, room);
-    this._setupHostPeerHandlers();
+    this._initBrokerSlots();
     this._attachWindowListeners();
+
+    try {
+      await this._connectFirstAvailableBroker(10000);
+    } catch (err) {
+      clearSavedHostRoom(this.roomCode);
+      this.destroy();
+      throw err;
+    }
+
     this._acquireWakeLock();
-    this._setStatus({ state: 'connected', label: 'Стол открыт', peersOnline: 0 });
-    this._emitState(room);
-    return room;
+    this._startHostPresencePruner();
+    this._broadcastState();
+    this._updateConnectionStatus();
+    this._emitState(this.room);
+    return this.room;
   }
 
   async resumeHostRoom(code) {
@@ -306,420 +564,345 @@ export class P2PBackend {
       throw new Error(`Сохранённая комната ${upper} не найдена на этом устройстве`);
     }
     if (saved.hostUid !== this.uid) {
-      // Align uid if saved from same device
       this.uid = saved.hostUid;
     }
 
-    const Peer = await loadPeerJs();
     this.role = 'host';
     this.roomCode = upper;
+    this.roomId = saved.roomId || `rm_${upper}_${saved.createdAt || Date.now()}`;
+    this.room = saved;
+    this.lastRoomUpdatedAt = saved.updatedAt || Date.now();
+
     this._setStatus({ state: 'connecting', label: 'Восстанавливаем стол…', peersOnline: 0 });
-
-    let peer = null;
-    let lastErr = null;
-    // Retry briefly in case the previous signaling socket is still expiring after reload
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        peer = await this._openPeer(Peer, peerIdForRoom(upper), 9000);
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (err?.peerType === 'unavailable-id' && attempt < 4) {
-          await sleep(1600);
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (!peer) {
-      throw lastErr || new Error('Не удалось восстановить комнату');
-    }
-
-    this.peer = peer;
-    this._setupHostPeerHandlers();
+    this._initBrokerSlots();
     this._attachWindowListeners();
+
+    try {
+      await this._connectFirstAvailableBroker(10000);
+    } catch (err) {
+      this.destroy();
+      throw err;
+    }
+
     this._acquireWakeLock();
-    this._setStatus({ state: 'connected', label: 'Стол восстановлен', peersOnline: 0 });
+    this._startHostPresencePruner();
+    this._broadcastState();
+    this._updateConnectionStatus();
     this._emitState(saved);
     return saved;
   }
 
-  _setupHostPeerHandlers() {
-    this.peer.on('connection', (conn) => {
-      const peerId = conn.peer;
-      const metaUid = conn.metadata?.uid || null;
-
-      conn.on('open', () => {
-        this.guestConns.set(peerId, { conn, uid: metaUid });
-        this._updateHostPeerCount();
-        // Push current state immediately for returning guests
-        if (this.room) {
-          try {
-            conn.send({ type: 'state', room: sanitize(this.room) });
-          } catch {
-            // ignore
-          }
-        }
-      });
-
-      conn.on('data', (msg) => {
-        this._handleHostIncomingMessage(conn, msg);
-      });
-
-      conn.on('close', () => {
-        this.guestConns.delete(peerId);
-        this._updateHostPeerCount();
-      });
-
-      conn.on('error', () => {
-        this.guestConns.delete(peerId);
-        this._updateHostPeerCount();
-      });
-    });
-
-    this.peer.on('disconnected', () => {
-      if (this.destroyed) return;
-      this._setStatus({ state: 'reconnecting', label: 'Переподключаем сервер…' });
-      setTimeout(() => {
-        if (!this.destroyed && this.peer && this.peer.disconnected && !this.peer.destroyed) {
-          try {
-            this.peer.reconnect();
-          } catch {
-            // ignore
-          }
-        }
-      }, 1200);
-    });
-
-    this.peer.on('open', () => {
-      if (!this.destroyed) {
-        this._updateHostPeerCount();
-      }
-    });
-
-    this.peer.on('error', (err) => {
-      console.warn('Host peer error:', err?.type, err);
-      if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
-        this._setStatus({ state: 'reconnecting', label: 'Нет связи с сетью…' });
-      }
+  _buildStateEnvelope() {
+    return JSON.stringify({
+      roomId: this.roomId,
+      updatedAt: this.room.updatedAt,
+      closed: false,
+      room: stripHistoryForBroadcast(this.room)
     });
   }
 
-  _updateHostPeerCount() {
-    let openCount = 0;
-    for (const entry of this.guestConns.values()) {
-      if (entry.conn?.open) openCount++;
+  _publishStateToClient(client) {
+    if (!this.room || !client?.isOpen) return;
+    const t = roomTopics(this.roomCode);
+    client.publish(t.state, this._buildStateEnvelope(), { retain: true });
+  }
+
+  _broadcastState() {
+    if (!this.room) return;
+    const t = roomTopics(this.roomCode);
+    this._publishAll(t.state, this._buildStateEnvelope(), { retain: true });
+  }
+
+  _rememberAck(reqId, ackObj) {
+    this.seenReqIds.set(reqId, ackObj);
+    if (this.seenReqIds.size > MAX_SEEN_REQS) {
+      const oldestKey = this.seenReqIds.keys().next().value;
+      this.seenReqIds.delete(oldestKey);
     }
-    const label = openCount > 0 ? `Онлайн: +${openCount}` : 'Стол открыт';
-    this._setStatus({ state: 'connected', label, peersOnline: openCount });
   }
 
-  _handleHostIncomingMessage(conn, msg) {
-    if (!msg || typeof msg !== 'object') return;
-    const entry = this.guestConns.get(conn.peer) || { conn, uid: conn.metadata?.uid || null };
-    this.guestConns.set(conn.peer, entry);
+  _sendHostAck(uid, ackObj) {
+    if (!uid) return;
+    const t = roomTopics(this.roomCode, uid);
+    this._publishAll(t.myAck, JSON.stringify(ackObj), { retain: false });
+  }
 
-    if (msg.type === 'ping') {
-      try {
-        conn.send({ type: 'pong' });
-      } catch {
-        // ignore
-      }
+  _handleRelayMessage(topic, payloadStr) {
+    if (!payloadStr) return; // Empty retained clear message
+    let msg;
+    try {
+      msg = JSON.parse(payloadStr);
+    } catch {
       return;
     }
+    if (!msg || typeof msg !== 'object') return;
 
-    if (msg.type === 'hello') {
-      const { reqId, uid, name } = msg;
-      if (!uid) {
-        this._sendAck(conn, reqId, false, 'Отсутствует ID игрока');
+    const t = roomTopics(this.roomCode, this.uid);
+
+    if (this.role === 'host') {
+      if (topic === t.presence) {
+        if (msg.uid && msg.uid !== this.uid) {
+          this.guestLastSeen.set(msg.uid, Date.now());
+          this._updateConnectionStatus();
+        }
         return;
       }
-      entry.uid = uid;
-      try {
-        const exists = this.room.state.players.some((p) => p.uid === uid);
-        if (!exists) {
-          this.room = executeRoomCommand(this.room, uid, 'join', { name });
-          saveHostRoom(this.roomCode, this.room);
-          this._emitState(this.room);
-          this._broadcastState(conn.peer);
-        }
-        this._sendAck(conn, reqId, true, null, this.room);
-      } catch (err) {
-        this._sendAck(conn, reqId, false, err?.message || 'Не удалось войти за стол');
+      if (topic === t.cmd) {
+        this._handleHostCommand(msg);
       }
       return;
     }
 
-    if (msg.type === 'cmd') {
-      const { reqId, command, payload } = msg;
-      const actorUid = entry.uid || msg.uid;
+    // Guest messages
+    if (topic === t.state) {
+      if (msg.closed) {
+        if (!this.roomId || msg.roomId === this.roomId) {
+          this.destroy();
+          if (this.closedCb) this.closedCb('Ведущий закрыл стол');
+        }
+        return;
+      }
+      if (msg.room) {
+        const incoming = normalizeRoom(msg.room);
+        if (this.roomId && msg.roomId && msg.roomId !== this.roomId) {
+          // New room created with same 4-letter code
+          this.lastRoomUpdatedAt = 0;
+        }
+        if (msg.roomId) this.roomId = msg.roomId;
+        if (!this.room || (incoming.updatedAt || 0) >= this.lastRoomUpdatedAt) {
+          this._emitState(incoming);
+        }
+      }
+      return;
+    }
+
+    if (topic === t.myAck && msg.reqId) {
+      const pending = this.pendingReqs.get(msg.reqId);
+      if (pending) {
+        this._clearPendingReq(msg.reqId);
+        if (msg.room) {
+          const incoming = normalizeRoom(msg.room);
+          if ((incoming.updatedAt || 0) >= this.lastRoomUpdatedAt) {
+            this._emitState(incoming);
+          }
+        }
+        if (msg.ok) {
+          pending.resolve(msg);
+        } else {
+          const err = new Error(msg.error || 'Действие не выполнено');
+          if (msg.code) err.code = msg.code;
+          pending.reject(err);
+        }
+      }
+    }
+  }
+
+  _handleHostCommand(msg) {
+    const { reqId, type, uid, name, command, payload, forceReclaim } = msg;
+    if (!reqId || !uid) return;
+
+    // Deduplicate identical requests received across multiple brokers
+    if (this.seenReqIds.has(reqId)) {
+      this._sendHostAck(uid, this.seenReqIds.get(reqId));
+      return;
+    }
+
+    if (uid !== this.uid) {
+      this.guestLastSeen.set(uid, Date.now());
+      this._updateConnectionStatus();
+    }
+
+    if (type === 'hello') {
       try {
-        this.room = executeRoomCommand(this.room, actorUid, command, payload || {});
+        const existingByUid = this.room.state.players.find((p) => p.uid === uid);
+        if (existingByUid) {
+          const ack = { reqId, ok: true, room: stripHistoryForBroadcast(this.room) };
+          this._rememberAck(reqId, ack);
+          this._sendHostAck(uid, ack);
+          return;
+        }
+
+        const cleanName = String(name || '').trim();
+        const existingByName = this.room.state.players.find(
+          (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+        );
+
+        if (existingByName && existingByName.uid !== this.room.hostUid) {
+          const lastSeen = this.guestLastSeen.get(existingByName.uid) || 0;
+          const isRecentlyActive = Date.now() - lastSeen < RECLAIM_ACTIVE_WINDOW_MS;
+          if (!isRecentlyActive || forceReclaim) {
+            this.room = rebindPlayerUid(this.room, existingByName.uid, uid);
+            this.guestLastSeen.delete(existingByName.uid);
+            this.guestLastSeen.set(uid, Date.now());
+            saveHostRoom(this.roomCode, this.room);
+            this._emitState(this.room);
+            this._broadcastState();
+            const ack = {
+              reqId,
+              ok: true,
+              reclaimed: true,
+              room: stripHistoryForBroadcast(this.room)
+            };
+            this._rememberAck(reqId, ack);
+            this._sendHostAck(uid, ack);
+            return;
+          }
+          const ack = {
+            reqId,
+            ok: false,
+            code: 'NAME_IN_USE',
+            error: `Игрок «${existingByName.name}» уже за столом. Если это вы (из другого браузера) — нажмите «Занять своё место».`
+          };
+          this._rememberAck(reqId, ack);
+          this._sendHostAck(uid, ack);
+          return;
+        }
+
+        this.room = executeRoomCommand(this.room, uid, 'join', { name: cleanName });
         saveHostRoom(this.roomCode, this.room);
         this._emitState(this.room);
         this._broadcastState();
-        this._sendAck(conn, reqId, true);
+        const ack = { reqId, ok: true, room: stripHistoryForBroadcast(this.room) };
+        this._rememberAck(reqId, ack);
+        this._sendHostAck(uid, ack);
       } catch (err) {
-        this._sendAck(conn, reqId, false, err?.message || 'Действие отклонено');
+        const ack = { reqId, ok: false, error: err?.message || 'Не удалось войти за стол' };
+        this._rememberAck(reqId, ack);
+        this._sendHostAck(uid, ack);
       }
+      return;
     }
-  }
 
-  _sendAck(conn, reqId, ok, error = null, room = null) {
-    if (!conn || !conn.open) return;
-    try {
-      const msg = { type: 'ack', reqId, ok };
-      if (error) msg.error = error;
-      if (room) msg.room = sanitize(room);
-      conn.send(msg);
-    } catch {
-      // ignore
-    }
-  }
-
-  _broadcastState(excludePeerId = null) {
-    if (!this.room) return;
-    const payload = { type: 'state', room: sanitize(this.room) };
-    for (const [peerId, entry] of this.guestConns.entries()) {
-      if (peerId === excludePeerId) continue;
-      if (entry.conn?.open) {
-        try {
-          entry.conn.send(payload);
-        } catch {
-          // ignore stale connection
-        }
+    if (type === 'cmd') {
+      try {
+        this.room = executeRoomCommand(this.room, uid, command, payload || {});
+        saveHostRoom(this.roomCode, this.room);
+        this._emitState(this.room);
+        this._broadcastState();
+        const ack = { reqId, ok: true, room: stripHistoryForBroadcast(this.room) };
+        this._rememberAck(reqId, ack);
+        this._sendHostAck(uid, ack);
+      } catch (err) {
+        const ack = { reqId, ok: false, error: err?.message || 'Действие отклонено' };
+        this._rememberAck(reqId, ack);
+        this._sendHostAck(uid, ack);
       }
     }
   }
 
   // ==================== GUEST LIFECYCLE ====================
 
-  async joinRoom(code, playerName) {
-    const Peer = await loadPeerJs();
+  async joinRoom(code, playerName, { forceReclaim = false } = {}) {
     const upper = code.trim().toUpperCase();
     this.role = 'guest';
     this.roomCode = upper;
     this.guestName = String(playerName || '').trim();
-    this._setStatus({ state: 'connecting', label: 'Подключаемся к ведущему…' });
+    this.lastRoomUpdatedAt = 0;
 
-    this.peer = await this._openPeer(Peer, undefined, 10000);
-    this._setupGuestPeerHandlers();
+    this._setStatus({ state: 'connecting', label: 'Подключаемся к столу…' });
+    this._initBrokerSlots();
     this._attachWindowListeners();
 
-    const room = await this._connectGuestToHost(10000);
-    this._startGuestHeartbeat();
-    this._emitState(room);
-    return room;
+    try {
+      await this._connectFirstAvailableBroker(10000);
+      const room = await this._sendGuestHello({ forceReclaim, timeoutMs: 11000 });
+      this._startGuestPresenceLoop();
+      this._updateConnectionStatus();
+      this._emitState(room);
+      return room;
+    } catch (err) {
+      this.destroy();
+      throw err;
+    }
   }
 
-  _setupGuestPeerHandlers() {
-    this.peer.on('disconnected', () => {
-      if (this.destroyed) return;
-      if (this.peer && !this.peer.destroyed) {
-        try {
-          this.peer.reconnect();
-        } catch {
-          // ignore
-        }
+  async _sendGuestHello({ forceReclaim = false, timeoutMs = 11000 } = {}) {
+    const reqId = randomId('hi', 10);
+    const ack = await this._sendGuestRequestWithRetry(
+      reqId,
+      { type: 'hello', uid: this.uid, name: this.guestName, forceReclaim: Boolean(forceReclaim) },
+      {
+        timeoutMs,
+        retryDelays: [2200, 4800, 7500],
+        timeoutError: `Ведущий комнаты ${this.roomCode} не отвечает. Проверьте код и что у ведущего открыт сайт.`
       }
-    });
-
-    this.peer.on('error', (err) => {
-      console.warn('Guest peer error:', err?.type, err);
-      if (err?.type === 'peer-unavailable') {
-        this._rejectAllPending(new Error(`Комната ${this.roomCode} не найдена или ведущий закрыл вкладку`));
-        this._setStatus({ state: 'reconnecting', label: 'Ждём ведущего…' });
-      }
-    });
-  }
-
-  async _connectGuestToHost(timeoutMs = 10000) {
-    if (!this.peer || this.peer.destroyed) {
-      const Peer = await loadPeerJs();
-      this.peer = await this._openPeer(Peer, undefined, 10000);
-      this._setupGuestPeerHandlers();
-    }
-
-    if (this.hostConn) {
-      try {
-        this.hostConn.close();
-      } catch {
-        // ignore
-      }
-      this.hostConn = null;
-    }
-
-    const hostPeerId = peerIdForRoom(this.roomCode);
-
-    const conn = await new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.peer?.off('error', onPeerError);
-        fn(val);
-      };
-
-      const timer = setTimeout(() => {
-        done(
-          reject,
-          new Error(
-            `Не удалось подключиться к комнате ${this.roomCode}. Проверьте код и что у ведущего открыта вкладка.`
-          )
-        );
-      }, timeoutMs);
-
-      const onPeerError = (err) => {
-        if (err?.type === 'peer-unavailable') {
-          done(
-            reject,
-            new Error(`Комната ${this.roomCode} не найдена. Проверьте код или попросите ведущего открыть вкладку.`)
-          );
-        }
-      };
-
-      this.peer.on('error', onPeerError);
-
-      const c = this.peer.connect(hostPeerId, {
-        reliable: true,
-        serialization: 'json',
-        metadata: { uid: this.uid, name: this.guestName }
-      });
-
-      c.on('open', () => done(resolve, c));
-      c.on('error', (err) => done(reject, err || new Error('Ошибка P2P-соединения')));
-    });
-
-    this.hostConn = conn;
-    this.reconnectAttempts = 0;
-
-    conn.on('data', (msg) => {
-      this._handleGuestIncomingMessage(msg);
-    });
-
-    conn.on('close', () => {
-      if (this.destroyed) return;
-      this._rejectAllPending(new Error('Связь с ведущим прервалась — переподключаемся…'));
-      this._setStatus({ state: 'reconnecting', label: 'Переподключение…' });
-      this._scheduleGuestReconnect();
-    });
-
-    conn.on('error', () => {
-      if (this.destroyed) return;
-      this._setStatus({ state: 'reconnecting', label: 'Переподключение…' });
-      this._scheduleGuestReconnect();
-    });
-
-    // Send hello handshake to register/reattach seat and get authoritative room state
-    const ack = await this._sendGuestRequest({
-      type: 'hello',
-      uid: this.uid,
-      name: this.guestName
-    });
-
-    this._setStatus({ state: 'connected', label: 'Подключено' });
+    );
     return normalizeRoom(ack.room);
   }
 
-  _handleGuestIncomingMessage(msg) {
-    if (!msg || typeof msg !== 'object') return;
-
-    if (msg.type === 'pong') return;
-
-    if (msg.type === 'state' && msg.room) {
-      this._emitState(msg.room);
-      return;
-    }
-
-    if (msg.type === 'ack' && msg.reqId) {
-      const pending = this.pendingReqs.get(msg.reqId);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this.pendingReqs.delete(msg.reqId);
-        if (msg.ok) pending.resolve(msg);
-        else pending.reject(new Error(msg.error || 'Действие не выполнено'));
-      }
-      return;
-    }
-
-    if (msg.type === 'room_closed') {
-      this.destroy();
-      if (this.closedCb) this.closedCb('Ведущий закрыл комнату');
-    }
+  _clearPendingReq(reqId) {
+    const entry = this.pendingReqs.get(reqId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    for (const rt of entry.retryTimers) clearTimeout(rt);
+    this.pendingReqs.delete(reqId);
   }
 
-  _sendGuestRequest(payload, timeoutMs = 8000) {
+  _sendGuestRequestWithRetry(reqId, body, { timeoutMs = 9000, retryDelays = [2500], timeoutError } = {}) {
+    const t = roomTopics(this.roomCode);
+    const envelope = JSON.stringify({ ...body, reqId });
+
     return new Promise((resolve, reject) => {
-      if (!this.hostConn || !this.hostConn.open) {
-        reject(new Error('Нет связи с телефоном ведущего — ждём переподключения…'));
-        return;
-      }
-      const reqId = 'r_' + Math.random().toString(36).slice(2, 10);
+      const retryTimers = [];
       const timer = setTimeout(() => {
-        this.pendingReqs.delete(reqId);
-        reject(new Error('Ведущий не ответил вовремя — попробуйте ещё раз'));
+        this._clearPendingReq(reqId);
+        reject(new Error(timeoutError || 'Ведущий не ответил вовремя — попробуйте ещё раз'));
       }, timeoutMs);
 
-      this.pendingReqs.set(reqId, { resolve, reject, timer });
-      try {
-        this.hostConn.send({ ...payload, reqId });
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingReqs.delete(reqId);
-        reject(err);
+      this.pendingReqs.set(reqId, { resolve, reject, timer, retryTimers });
+
+      const sentNow = this._publishAll(t.cmd, envelope, { retain: false });
+      if (sentNow === 0) {
+        // Schedule quick retry once a broker connects
+        retryTimers.push(
+          setTimeout(() => {
+            if (this.pendingReqs.has(reqId)) {
+              this._publishAll(t.cmd, envelope, { retain: false });
+            }
+          }, 800)
+        );
+      }
+
+      for (const delay of retryDelays) {
+        retryTimers.push(
+          setTimeout(() => {
+            if (this.pendingReqs.has(reqId)) {
+              this._publishAll(t.cmd, envelope, { retain: false });
+            }
+          }, delay)
+        );
       }
     });
   }
 
   _rejectAllPending(err) {
-    for (const [reqId, p] of this.pendingReqs.entries()) {
-      clearTimeout(p.timer);
-      p.reject(err);
-      this.pendingReqs.delete(reqId);
+    for (const reqId of Array.from(this.pendingReqs.keys())) {
+      const entry = this.pendingReqs.get(reqId);
+      if (!entry) continue;
+      this._clearPendingReq(reqId);
+      entry.reject(err);
     }
   }
 
-  _startGuestHeartbeat() {
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = setInterval(() => {
-      if (this.destroyed || this.role !== 'guest') return;
-      if (this.hostConn?.open) {
-        try {
-          this.hostConn.send({ type: 'ping' });
-        } catch {
-          this._scheduleGuestReconnect(400);
-        }
-      } else {
-        this._scheduleGuestReconnect(400);
-      }
-    }, 10000);
+  _publishPresenceToClient(client) {
+    if (!this.roomCode || !client?.isOpen) return;
+    const t = roomTopics(this.roomCode);
+    client.publish(t.presence, JSON.stringify({ uid: this.uid, ts: Date.now() }), { retain: false });
   }
 
-  _scheduleGuestReconnect(explicitDelay = null) {
-    if (this.destroyed || this.role !== 'guest' || this.reconnectTimer) return;
-    const delay =
-      explicitDelay !== null
-        ? explicitDelay
-        : Math.min(5000, 1200 * Math.pow(1.6, Math.min(this.reconnectAttempts, 5)));
-    this.reconnectAttempts++;
-    this._setStatus({ state: 'reconnecting', label: 'Переподключение…' });
+  _publishPresence() {
+    if (!this.roomCode) return;
+    const t = roomTopics(this.roomCode);
+    this._publishAll(t.presence, JSON.stringify({ uid: this.uid, ts: Date.now() }), { retain: false });
+  }
 
-    this.reconnectTimer = setTimeout(async () => {
-      this.reconnectTimer = null;
+  _startGuestPresenceLoop() {
+    if (this.presenceTimer) clearInterval(this.presenceTimer);
+    this._publishPresence();
+    this.presenceTimer = setInterval(() => {
       if (this.destroyed || this.role !== 'guest') return;
-      if (this.hostConn?.open) {
-        this._setStatus({ state: 'connected', label: 'Подключено' });
-        return;
-      }
-      try {
-        const room = await this._connectGuestToHost(8000);
-        this._emitState(room);
-      } catch {
-        this._scheduleGuestReconnect();
-      }
-    }, delay);
+      this._publishPresence();
+    }, PRESENCE_INTERVAL_MS);
   }
 
   // ==================== SHARED DISPATCH & CLEANUP ====================
@@ -734,7 +917,18 @@ export class P2PBackend {
     }
 
     if (this.role === 'guest') {
-      await this._sendGuestRequest({ type: 'cmd', uid: this.uid, command, payload });
+      if (this._openBrokerCount() === 0) {
+        await this._waitForAnyOpenBroker(3500);
+      }
+      if (this._openBrokerCount() === 0) {
+        throw new Error('Нет связи — переподключаемся, повторите через пару секунд');
+      }
+      const reqId = randomId('c', 10);
+      await this._sendGuestRequestWithRetry(
+        reqId,
+        { type: 'cmd', uid: this.uid, command, payload },
+        { timeoutMs: 9000, retryDelays: [2500] }
+      );
       return this.room;
     }
 
@@ -742,16 +936,10 @@ export class P2PBackend {
   }
 
   closeRoomAsHost() {
-    if (this.role === 'host') {
-      for (const entry of this.guestConns.values()) {
-        if (entry.conn?.open) {
-          try {
-            entry.conn.send({ type: 'room_closed' });
-          } catch {
-            // ignore
-          }
-        }
-      }
+    if (this.role === 'host' && this.roomCode) {
+      const t = roomTopics(this.roomCode);
+      this._publishAll(t.state, JSON.stringify({ roomId: this.roomId, closed: true }), { retain: false });
+      this._publishAll(t.state, '', { retain: true }); // Clear retained room snapshot
       clearSavedHostRoom(this.roomCode);
     }
     this.destroy();
@@ -762,82 +950,33 @@ export class P2PBackend {
     this._detachWindowListeners();
     this._releaseWakeLock();
 
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    if (this.presenceTimer) {
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
     }
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
+    if (this.presencePruneTimer) {
+      clearInterval(this.presencePruneTimer);
+      this.presencePruneTimer = null;
     }
+
     this._rejectAllPending(new Error('Соединение закрыто'));
 
-    for (const entry of this.guestConns.values()) {
-      try {
-        entry.conn?.close();
-      } catch {
-        // ignore
+    for (const slot of this.brokerSlots.values()) {
+      if (slot.retryTimer) {
+        clearTimeout(slot.retryTimer);
+        slot.retryTimer = null;
       }
-    }
-    this.guestConns.clear();
-
-    if (this.hostConn) {
-      try {
-        this.hostConn.close();
-      } catch {
-        // ignore
-      }
-      this.hostConn = null;
-    }
-
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // ignore
-      }
-      this.peer = null;
-    }
-  }
-
-  _openPeer(PeerCtor, requestedId, timeoutMs = 10000) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const peer = requestedId
-        ? new PeerCtor(requestedId, PEER_OPTIONS)
-        : new PeerCtor(PEER_OPTIONS);
-
-      const done = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        fn(val);
-      };
-
-      const timer = setTimeout(() => {
+      if (slot.client) {
         try {
-          peer.destroy();
+          slot.client.close();
         } catch {
           // ignore
         }
-        done(reject, new Error('Сервер подключения не ответил — проверьте интернет'));
-      }, timeoutMs);
-
-      peer.once('open', () => done(resolve, peer));
-      peer.once('error', (err) => {
-        try {
-          peer.destroy();
-        } catch {
-          // ignore
-        }
-        const wrapped = new Error(
-          err?.type === 'unavailable-id'
-            ? 'Код комнаты занят, пробуем снова…'
-            : 'Ошибка P2P-подключения — проверьте интернет'
-        );
-        wrapped.peerType = err?.type;
-        done(reject, wrapped);
-      });
-    });
+        slot.client = null;
+      }
+      slot.open = false;
+      slot.connecting = false;
+    }
+    this.brokerSlots.clear();
   }
 }

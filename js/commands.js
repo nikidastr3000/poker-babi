@@ -23,6 +23,14 @@ export function executeRoomCommand(room, actorUid, command, payload = {}, now = 
     case 'join':
       return addPlayerToRoom(room, actorUid, payload.name, now);
 
+    case 'host_add_player': {
+      if (actorUid !== room.hostUid) {
+        throw new Error('Добавлять игроков вручную может только ведущий');
+      }
+      const manualUid = payload.uid || 'manual_' + Math.random().toString(36).slice(2, 8);
+      return addPlayerToRoom(room, manualUid, payload.name, now);
+    }
+
     case 'start_hand':
       return startNewHand(room, actorUid, now);
 

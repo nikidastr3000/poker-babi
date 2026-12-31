@@ -360,4 +360,262 @@ test('Command dispatcher enforces host permissions and supports host_act_for_tur
   assert.equal(room.state.turnUid, 'guest1');
 });
 
+test('MQTT 3.1.1 codec handles Cyrillic UTF-8, large payloads, fragmentation, and QoS-1 packetId', async () => {
+  const {
+    encodeConnect,
+    encodeSubscribe,
+    encodePublish,
+    encodeRemainingLength,
+    parseMqttPackets
+  } = await import('../js/mqtt-ws.js');
+
+  assert.deepEqual(encodeRemainingLength(0), [0]);
+  assert.deepEqual(encodeRemainingLength(127), [127]);
+  assert.deepEqual(encodeRemainingLength(128), [128, 1]);
+  assert.deepEqual(encodeRemainingLength(16384), [128, 128, 1]);
+
+  const connectPkt = encodeConnect('клиент_1', 25);
+  assert.equal(connectPkt[0], 0x10);
+  const subPkt = encodeSubscribe(42, ['pbabi/v2/r/ABCD/state', 'pbabi/v2/r/ABCD/ack/u1']);
+  assert.equal(subPkt[0], 0x82);
+
+  // Publish Cyrillic + >16KB payload
+  const bigPayload = JSON.stringify({ name: 'Никита', note: 'Фишки'.repeat(4000) });
+  const pubBig = encodePublish('pbabi/v2/r/ABCD/state', bigPayload, { retain: true });
+
+  // Fragment into 3 chunks and reassemble
+  const part1 = pubBig.slice(0, 17);
+  const part2 = pubBig.slice(17, 5000);
+  const part3 = pubBig.slice(5000);
+  const r1 = parseMqttPackets(part1);
+  assert.equal(r1.packets.length, 0);
+  const r2 = parseMqttPackets(new Uint8Array([...r1.remainder, ...part2]));
+  assert.equal(r2.packets.length, 0);
+  const r3 = parseMqttPackets(new Uint8Array([...r2.remainder, ...part3]));
+  assert.equal(r3.packets.length, 1);
+  assert.equal(r3.packets[0].topic, 'pbabi/v2/r/ABCD/state');
+  assert.equal(r3.packets[0].retain, true);
+  assert.deepEqual(JSON.parse(r3.packets[0].payload), JSON.parse(bigPayload));
+
+  // Coalesced packets (CONNACK + SUBACK + QoS-1 PUBLISH)
+  const connack = Uint8Array.of(0x20, 0x02, 0x00, 0x00);
+  const suback = Uint8Array.of(0x90, 0x03, 0x00, 0x2a, 0x00);
+  const tBytes = new TextEncoder().encode('a/b');
+  const pBytes = new TextEncoder().encode('Привет');
+  const bodyLen = 2 + tBytes.length + 2 + pBytes.length;
+  const qos1Pub = Uint8Array.of(
+    0x32,
+    bodyLen,
+    0,
+    tBytes.length,
+    ...tBytes,
+    0x00,
+    0x07, // packetId = 7
+    ...pBytes
+  );
+  const coalesced = new Uint8Array([...connack, ...suback, ...qos1Pub]);
+  const parsed = parseMqttPackets(coalesced);
+  assert.equal(parsed.packets.length, 3);
+  assert.equal(parsed.packets[0].type, 'connack');
+  assert.equal(parsed.packets[1].type, 'suback');
+  assert.equal(parsed.packets[1].packetId, 42);
+  assert.equal(parsed.packets[2].type, 'publish');
+  assert.equal(parsed.packets[2].qos, 1);
+  assert.equal(parsed.packets[2].packetId, 7);
+  assert.equal(parsed.packets[2].payload, 'Привет');
+});
+
+test('rebindPlayerUid migrates active state and undo history; host_add_player enforces host-only', async () => {
+  const { rebindPlayerUid } = await import('../js/engine.js');
+  const { executeRoomCommand } = await import('../js/commands.js');
+
+  let room = createRoomData('RCLM', 'h1', 'Никита');
+  room = executeRoomCommand(room, 'h1', 'host_add_player', { name: 'Боря', uid: 'old_borya' });
+  assert.throws(
+    () => executeRoomCommand(room, 'old_borya', 'host_add_player', { name: 'Взлом' }),
+    /только ведущий/
+  );
+
+  room = startNewHand(room, 'h1');
+  // Heads-up: h1 is SB/Dealer, old_borya is BB
+  room = applyPlayerAction(room, 'h1', 'call');
+  assert.equal(room.state.turnUid, 'old_borya');
+
+  // Reclaim Боря's seat from a new browser uid
+  room = rebindPlayerUid(room, 'old_borya', 'new_borya');
+  assert.equal(room.state.turnUid, 'new_borya');
+  assert.equal(room.state.bbUid, 'new_borya');
+  assert.equal(room.playerUids.new_borya, true);
+  assert.equal(room.playerUids.old_borya, undefined);
+
+  // Undo snapshot also migrated cleanly
+  room = undoLastAction(room, 'h1');
+  assert.equal(room.state.bbUid, 'new_borya');
+  assert.ok(room.state.players.some((p) => p.uid === 'new_borya'));
+  assert.ok(!room.state.players.some((p) => p.uid === 'old_borya'));
+
+  // Cannot rebind host seat
+  assert.throws(() => rebindPlayerUid(room, 'h1', 'h2'), /ведущего/);
+});
+
+test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and closeRoomAsHost', async () => {
+  const { encodePublish, parseMqttPackets } = await import('../js/mqtt-ws.js');
+  const { P2PBackend } = await import('../js/p2p.js');
+
+  // Minimal in-memory dual-broker MQTT-over-WSS simulator
+  const brokers = new Map();
+  const getBroker = (url) => {
+    if (!brokers.has(url)) {
+      brokers.set(url, { retained: new Map(), clients: new Set() });
+    }
+    return brokers.get(url);
+  };
+
+  class MockMqttWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.broker = getBroker(url);
+      this.subs = new Set();
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.broker.clients.add(this);
+        if (this.onopen) this.onopen();
+      });
+    }
+    _emit(bytes) {
+      if (this.readyState === 1 && this.onmessage) {
+        this.onmessage({ data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) });
+      }
+    }
+    send(raw) {
+      const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      const header = data[0];
+      const type = (header >>> 4) & 0x0f;
+      if (type === 1) {
+        // CONNECT -> CONNACK
+        queueMicrotask(() => this._emit(Uint8Array.of(0x20, 0x02, 0x00, 0x00)));
+      } else if (type === 8) {
+        // SUBSCRIBE -> parse topics & send SUBACK + retained matches
+        let idx = 1;
+        let remLen = 0;
+        let mult = 1;
+        while (idx < data.length) {
+          const b = data[idx++];
+          remLen += (b & 0x7f) * mult;
+          if ((b & 0x80) === 0) break;
+          mult *= 128;
+        }
+        const packetId = (data[idx] << 8) | data[idx + 1];
+        idx += 2;
+        const added = [];
+        while (idx < data.length) {
+          const tLen = (data[idx] << 8) | data[idx + 1];
+          idx += 2;
+          const topic = new TextDecoder().decode(data.subarray(idx, idx + tLen));
+          idx += tLen + 1; // skip qos byte
+          this.subs.add(topic);
+          added.push(topic);
+        }
+        queueMicrotask(() => {
+          this._emit(Uint8Array.of(0x90, 2 + added.length, (packetId >>> 8) & 0xff, packetId & 0xff, ...added.map(() => 0)));
+          for (const topic of added) {
+            if (this.broker.retained.has(topic)) {
+              const payload = this.broker.retained.get(topic);
+              this._emit(encodePublish(topic, payload, { retain: true }));
+            }
+          }
+        });
+      } else if (type === 3) {
+        // PUBLISH -> store retained & fan out to subscribers on this broker
+        const { packets } = parseMqttPackets(data);
+        for (const pkt of packets) {
+          if (pkt.retain) {
+            if (pkt.payload === '') this.broker.retained.delete(pkt.topic);
+            else this.broker.retained.set(pkt.topic, pkt.payload);
+          }
+          for (const client of this.broker.clients) {
+            if (client.subs.has(pkt.topic)) {
+              const bytes = encodePublish(pkt.topic, pkt.payload, { retain: pkt.retain });
+              queueMicrotask(() => client._emit(bytes));
+            }
+          }
+        }
+      } else if (type === 12) {
+        // PINGREQ -> PINGRESP
+        queueMicrotask(() => this._emit(Uint8Array.of(0xd0, 0x00)));
+      } else if (type === 14) {
+        this.close();
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.broker.clients.delete(this);
+      if (this.onclose) this.onclose();
+    }
+  }
+
+  const testBrokers = ['wss://mock-a/mqtt', 'wss://mock-b/mqtt'];
+  let hostState = null;
+  let guestState = null;
+  let closedMsg = null;
+
+  const host = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'host_u' });
+  host.onState((r) => { hostState = r; });
+
+  const guest1 = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u1' });
+  guest1.onState((r) => { guestState = r; });
+  guest1.onClosed((m) => { closedMsg = m; });
+
+  const created = await host.createRoom('Никита');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Guest 1 joins across BOTH brokers (dedup prevents duplicate join error!)
+  await guest1.joinRoom(created.code, 'Данил');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(hostState.state.players.length, 2);
+  assert.equal(guestState.state.players.length, 2);
+
+  // Host starts hand -> history exists on host, MUST be stripped in guest broadcast!
+  await host.dispatch('start_hand');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(hostState.history.length >= 1);
+  assert.equal(guestState.history.length, 0);
+  assert.ok(guestState.historyCount >= 1);
+
+  // Guest 2 (same name, different browser uid) tries without forceReclaim -> NAME_IN_USE
+  const guest2 = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u2' });
+  const guest2Reclaim = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u2' });
+  try {
+    await assert.rejects(
+      () => guest2.joinRoom(created.code, 'Данил'),
+      (err) => err.code === 'NAME_IN_USE'
+    );
+
+    // Guest 2 retries on fresh instance with forceReclaim: true -> takes over Данил's seat cleanly!
+    await guest2Reclaim.joinRoom(created.code, 'Данил', { forceReclaim: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(hostState.state.players.length, 2);
+    assert.ok(hostState.state.players.some((p) => p.uid === 'guest_u2' && p.name === 'Данил'));
+
+    // Host closes room -> guest receives closed notification and retained snapshot is wiped
+    host.closeRoomAsHost();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(closedMsg);
+    for (const url of testBrokers) {
+      assert.equal(brokers.get(url).retained.size, 0);
+    }
+  } finally {
+    host.destroy();
+    guest1.destroy();
+    guest2.destroy();
+    guest2Reclaim.destroy();
+  }
+});
+
+
 

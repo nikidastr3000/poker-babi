@@ -244,6 +244,70 @@ export function transferHost(rawRoom, newHostUid, actorUid, now = Date.now()) {
   return room;
 }
 
+function rebindStateUid(state, oldUid, newUid) {
+  if (!state) return;
+  if (Array.isArray(state.players)) {
+    for (const p of state.players) {
+      if (p.uid === oldUid) p.uid = newUid;
+    }
+  }
+  if (state.sbUid === oldUid) state.sbUid = newUid;
+  if (state.bbUid === oldUid) state.bbUid = newUid;
+  if (state.turnUid === oldUid) state.turnUid = newUid;
+  if (Array.isArray(state.pots)) {
+    for (const pot of state.pots) {
+      if (Array.isArray(pot.eligibleUids)) {
+        pot.eligibleUids = pot.eligibleUids.map((id) => (id === oldUid ? newUid : id));
+      }
+    }
+  }
+  if (state.pendingPenalties && state.pendingPenalties[oldUid]) {
+    const pen = state.pendingPenalties[oldUid];
+    pen.uid = newUid;
+    state.pendingPenalties[newUid] = pen;
+    delete state.pendingPenalties[oldUid];
+  }
+  if (state.lastHandResult && Array.isArray(state.lastHandResult.awards)) {
+    for (const award of state.lastHandResult.awards) {
+      if (Array.isArray(award.winnerUids)) {
+        award.winnerUids = award.winnerUids.map((id) => (id === oldUid ? newUid : id));
+      }
+    }
+  }
+}
+
+/**
+ * Safely migrate a non-host player's uid (e.g. player switched from Telegram WebView to Safari).
+ * Updates active state AND undo history snapshots so Undo stays completely consistent.
+ */
+export function rebindPlayerUid(rawRoom, oldUid, newUid, now = Date.now()) {
+  const room = normalizeRoom(rawRoom);
+  if (!oldUid || !newUid) throw new Error('Не указан идентификатор игрока');
+  if (oldUid === room.hostUid) {
+    throw new Error('Нельзя перепривязать место ведущего');
+  }
+  if (oldUid === newUid) return room;
+
+  const target = room.state.players.find((p) => p.uid === oldUid);
+  if (!target) throw new Error('Игрок не найден');
+
+  const conflict = room.state.players.some((p) => p.uid === newUid);
+  if (conflict) {
+    throw new Error('Этот идентификатор уже занят другим игроком');
+  }
+
+  rebindStateUid(room.state, oldUid, newUid);
+  if (Array.isArray(room.history)) {
+    for (const snap of room.history) {
+      rebindStateUid(snap, oldUid, newUid);
+    }
+  }
+  syncPlayerUids(room);
+  appendLog(room.state, `${target.name} переподключился(лась) к столу`);
+  room.updatedAt = now;
+  return room;
+}
+
 /**
  * Find next player index clockwise matching predicate, starting strictly after startIndex.
  */
