@@ -1525,3 +1525,121 @@ button:disabled {
   border-radius: var(--radius-sm);
   background: rgba(8, 25, 19, 0.56);
 }
+
+/* Mode selector (P2P vs One-phone) */
+.mode-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mode-option {
+  width: 100%;
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: rgba(8, 25, 19, 0.54);
+  border: 1px solid var(--line-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mode-option strong {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink-primary);
+}
+
+.mode-option span {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.mode-option.active {
+  background: rgba(46, 161, 104, 0.16);
+  border-color: rgba(46, 161, 104, 0.6);
+}
+
+.mode-option.active span {
+  color: var(--ink-secondary);
+}
+
+/* Topbar live connection indicators */
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.conn-dot.dot-ok {
+  background: #42d487;
+  box-shadow: 0 0 6px rgba(66, 212, 135, 0.55);
+}
+
+.conn-dot.dot-warn {
+  background: var(--gold-bright);
+}
+
+.conn-dot.dot-off {
+  background: #e6685d;
+}
+
+.peers-tag {
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--emerald-soft);
+  color: #7ee3af;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.reconn-tag {
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--amber-soft);
+  color: #ffc581;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+.host-keep-tip {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.add-local-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.input-sm {
+  padding: 9px 12px;
+  font-size: 14px;
+}
+
+.waiting-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.proxy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: rgba(220, 168, 72, 0.16);
+  border: 1px solid rgba(220, 168, 72, 0.36);
+  font-size: 12.5px;
+  color: var(--gold-bright);
+}
+
