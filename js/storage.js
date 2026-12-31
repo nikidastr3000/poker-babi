@@ -1,54 +1,40 @@
-import {
-  createRoomData,
-  generateRoomCode,
-  normalizeRoom
-} from './engine.js';
+import { createRoomData, generateRoomCode, normalizeRoom } from './engine.js';
+import { executeRoomCommand } from './commands.js';
 import { getActiveFirebaseConfig } from './firebase-config.js';
+import { P2PBackend } from './p2p.js';
 
 const FIREBASE_VERSION = '10.14.1';
-const DEMO_STORAGE_PREFIX = 'poker_babi_demo_room_';
-const DEMO_UID_KEY = 'poker_babi_demo_uid';
+const LOCAL_STORAGE_PREFIX = 'poker_babi_local_room_v1_';
+const LOCAL_UID_KEY = 'poker_babi_local_uid_v1';
 
-function sanitizeForFirebase(obj) {
+function sanitize(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-function getOrCreateDemoUid() {
-  let uid = localStorage.getItem(DEMO_UID_KEY);
+function getOrCreateLocalUid() {
+  let uid = localStorage.getItem(LOCAL_UID_KEY);
   if (!uid) {
-    uid = 'demo_' + Math.random().toString(36).slice(2, 10);
-    localStorage.setItem(DEMO_UID_KEY, uid);
+    uid = 'local_' + Math.random().toString(36).slice(2, 10);
+    localStorage.setItem(LOCAL_UID_KEY, uid);
   }
   return uid;
 }
 
 /**
- * Local demo storage (no Firebase required) — supports same-device testing and multi-tab sync.
+ * Single-device Pass-and-Play / Local Table backend (zero network needed).
  */
-class LocalDemoBackend {
+export class LocalTableBackend {
   constructor() {
-    this.mode = 'demo';
-    this.uid = getOrCreateDemoUid();
-    this.channel = typeof BroadcastChannel !== 'undefined'
-      ? new BroadcastChannel('poker_babi_demo_sync')
-      : null;
-    this.listeners = new Map();
-
-    if (this.channel) {
-      this.channel.onmessage = (ev) => {
-        const { roomCode } = ev.data || {};
-        if (roomCode) this._notify(roomCode);
-      };
-    }
-    window.addEventListener('storage', (ev) => {
-      if (ev.key && ev.key.startsWith(DEMO_STORAGE_PREFIX)) {
-        const code = ev.key.slice(DEMO_STORAGE_PREFIX.length);
-        this._notify(code);
-      }
-    });
+    this.mode = 'local';
+    this.uid = getOrCreateLocalUid();
+    this.roomCode = null;
+    this.room = null;
+    this.stateCb = null;
+    this.statusCb = null;
+    this.closedCb = null;
   }
 
-  async init() {
+  getUid() {
     return this.uid;
   }
 
@@ -56,12 +42,24 @@ class LocalDemoBackend {
     this.uid = uid;
   }
 
-  getUid() {
-    return this.uid;
+  getStatus() {
+    return { state: 'connected', label: 'Один телефон', peersOnline: 0, wakeLocked: false };
+  }
+
+  onState(cb) {
+    this.stateCb = cb;
+  }
+
+  onStatus(cb) {
+    this.statusCb = cb;
+  }
+
+  onClosed(cb) {
+    this.closedCb = cb;
   }
 
   _key(code) {
-    return DEMO_STORAGE_PREFIX + code.toUpperCase();
+    return LOCAL_STORAGE_PREFIX + code.toUpperCase();
   }
 
   _read(code) {
@@ -78,20 +76,10 @@ class LocalDemoBackend {
     if (room === null) {
       localStorage.removeItem(this._key(code));
     } else {
-      localStorage.setItem(this._key(code), JSON.stringify(sanitizeForFirebase(room)));
+      localStorage.setItem(this._key(code), JSON.stringify(sanitize(room)));
     }
-    this._notify(code);
-    if (this.channel) {
-      this.channel.postMessage({ roomCode: code.toUpperCase() });
-    }
-  }
-
-  _notify(code) {
-    const upper = code.toUpperCase();
-    const cbs = this.listeners.get(upper);
-    if (!cbs) return;
-    const room = this._read(upper);
-    cbs.forEach((cb) => cb(room));
+    this.room = room ? normalizeRoom(room) : null;
+    if (this.stateCb) this.stateCb(this.room);
   }
 
   async createRoom(hostName) {
@@ -101,71 +89,109 @@ class LocalDemoBackend {
       code = generateRoomCode();
       tries++;
     }
+    this.roomCode = code;
     const room = createRoomData(code, this.uid, hostName);
     this._write(code, room);
+    if (this.statusCb) this.statusCb(this.getStatus());
     return room;
   }
 
-  async getRoom(code) {
-    return this._read(code.toUpperCase());
+  async resumeHostRoom(code) {
+    const upper = code.toUpperCase();
+    const room = this._read(upper);
+    if (!room) throw new Error(`Комната ${upper} не найдена`);
+    this.roomCode = upper;
+    this.uid = room.hostUid;
+    this.room = room;
+    if (this.statusCb) this.statusCb(this.getStatus());
+    if (this.stateCb) this.stateCb(room);
+    return room;
   }
 
-  subscribeRoom(code, callback) {
+  async joinRoom(code, name) {
     const upper = code.toUpperCase();
-    if (!this.listeners.has(upper)) {
-      this.listeners.set(upper, new Set());
-    }
-    this.listeners.get(upper).add(callback);
-    // Emit immediately
-    callback(this._read(upper));
-    return () => {
-      const set = this.listeners.get(upper);
-      if (set) {
-        set.delete(callback);
-        if (set.size === 0) this.listeners.delete(upper);
-      }
-    };
-  }
-
-  async updateRoom(code, mutatorFn) {
-    const upper = code.toUpperCase();
-    const current = this._read(upper);
-    if (!current) throw new Error('Комната не найдена');
-    const next = mutatorFn(current);
+    const room = this._read(upper);
+    if (!room) throw new Error(`Комната ${upper} не найдена`);
+    this.roomCode = upper;
+    const next = executeRoomCommand(room, this.uid, 'join', { name });
     this._write(upper, next);
     return next;
+  }
+
+  async dispatch(command, payload = {}, overrideActorUid = null) {
+    const current = this._read(this.roomCode);
+    if (!current) throw new Error('Комната не найдена');
+    const actor = overrideActorUid || this.uid;
+    const next = executeRoomCommand(current, actor, command, payload);
+    this._write(this.roomCode, next);
+    return next;
+  }
+
+  closeRoomAsHost() {
+    if (this.roomCode) {
+      localStorage.removeItem(this._key(this.roomCode));
+    }
+    this.destroy();
+  }
+
+  destroy() {
+    this.roomCode = null;
+    this.room = null;
   }
 }
 
 /**
- * Real Firebase Realtime Database + Anonymous Auth backend (loaded via official ESM CDN).
+ * Optional Firebase Realtime Database backend (used only if firebaseConfig is explicitly set).
  */
-class FirebaseRtdbBackend {
+export class FirebaseRtdbBackend {
   constructor(config) {
     this.mode = 'firebase';
     this.config = config;
     this.uid = null;
+    this.roomCode = null;
+    this.room = null;
     this.app = null;
     this.auth = null;
     this.db = null;
     this.fbDb = null;
+    this.unsub = null;
+    this.stateCb = null;
+    this.statusCb = null;
+    this.closedCb = null;
   }
 
-  async init() {
-    if (this.uid) return this.uid;
+  getUid() {
+    return this.uid;
+  }
 
+  getStatus() {
+    return { state: 'connected', label: 'Firebase', peersOnline: 0, wakeLocked: false };
+  }
+
+  onState(cb) {
+    this.stateCb = cb;
+  }
+
+  onStatus(cb) {
+    this.statusCb = cb;
+  }
+
+  onClosed(cb) {
+    this.closedCb = cb;
+  }
+
+  async _init() {
+    if (this.uid) return this.uid;
     const [fbApp, fbAuth, fbDb] = await Promise.all([
       import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-app.js`),
       import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-auth.js`),
       import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-database.js`)
     ]);
-
     this.fbDb = fbDb;
     const existingApps = fbApp.getApps();
     this.app = existingApps.length > 0 ? existingApps[0] : fbApp.initializeApp(this.config);
     this.auth = fbAuth.getAuth(this.app);
     this.db = fbDb.getDatabase(this.app);
-
     if (!this.auth.currentUser) {
       const cred = await fbAuth.signInAnonymously(this.auth);
       this.uid = cred.user.uid;
@@ -175,91 +201,105 @@ class FirebaseRtdbBackend {
     return this.uid;
   }
 
-  getUid() {
-    return this.uid;
-  }
-
   _roomRef(code) {
     return this.fbDb.ref(this.db, `rooms/${code.toUpperCase()}`);
   }
 
-  async createRoom(hostName) {
-    await this.init();
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const code = generateRoomCode();
-      const roomRef = this._roomRef(code);
-      const roomData = sanitizeForFirebase(createRoomData(code, this.uid, hostName));
-
-      const result = await this.fbDb.runTransaction(roomRef, (current) => {
-        if (current !== null) {
-          return; // Abort and retry another code
-        }
-        return roomData;
-      });
-
-      if (result.committed) {
-        return normalizeRoom(result.snapshot.val());
+  _subscribe(code) {
+    if (this.unsub) this.unsub();
+    this.roomCode = code.toUpperCase();
+    this.unsub = this.fbDb.onValue(this._roomRef(this.roomCode), (snap) => {
+      if (!snap.exists()) {
+        if (this.closedCb) this.closedCb('Комната закрыта');
+        return;
       }
-    }
-    throw new Error('Не удалось создать комнату — попробуйте ещё раз');
+      this.room = normalizeRoom(snap.val());
+      if (this.stateCb) this.stateCb(this.room);
+    });
+    if (this.statusCb) this.statusCb(this.getStatus());
   }
 
-  async getRoom(code) {
-    await this.init();
+  async createRoom(hostName) {
+    await this._init();
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const code = generateRoomCode();
+      const roomData = sanitize(createRoomData(code, this.uid, hostName));
+      const res = await this.fbDb.runTransaction(this._roomRef(code), (cur) =>
+        cur !== null ? undefined : roomData
+      );
+      if (res.committed) {
+        this._subscribe(code);
+        return normalizeRoom(res.snapshot.val());
+      }
+    }
+    throw new Error('Не удалось создать комнату');
+  }
+
+  async resumeHostRoom(code) {
+    await this._init();
     const snap = await this.fbDb.get(this._roomRef(code));
-    if (!snap.exists()) return null;
+    if (!snap.exists()) throw new Error(`Комната ${code} не найдена`);
+    this._subscribe(code);
     return normalizeRoom(snap.val());
   }
 
-  subscribeRoom(code, callback, onError) {
-    const roomRef = this._roomRef(code);
-    const unsubscribe = this.fbDb.onValue(
-      roomRef,
-      (snap) => {
-        callback(snap.exists() ? normalizeRoom(snap.val()) : null);
-      },
-      (err) => {
-        if (onError) onError(err);
-      }
-    );
-    return unsubscribe;
+  async joinRoom(code, name) {
+    await this._init();
+    const upper = code.trim().toUpperCase();
+    const snap = await this.fbDb.get(this._roomRef(upper));
+    if (!snap.exists()) throw new Error(`Комната ${upper} не найдена`);
+    const existing = normalizeRoom(snap.val());
+    if (!existing.state.players.some((p) => p.uid === this.uid)) {
+      await this._runTx(upper, (r) => executeRoomCommand(r, this.uid, 'join', { name }));
+    }
+    this._subscribe(upper);
+    return this.room || existing;
   }
 
-  async updateRoom(code, mutatorFn) {
-    await this.init();
-    const roomRef = this._roomRef(code);
-    let capturedError = null;
-
-    const result = await this.fbDb.runTransaction(roomRef, (current) => {
-      if (current === null) {
-        return current;
-      }
+  async _runTx(code, mutator) {
+    let capturedErr = null;
+    const res = await this.fbDb.runTransaction(this._roomRef(code), (cur) => {
+      if (cur === null) return cur;
       try {
-        capturedError = null;
-        const next = mutatorFn(normalizeRoom(current));
-        return next === null ? null : sanitizeForFirebase(next);
+        capturedErr = null;
+        const next = mutator(normalizeRoom(cur));
+        return next === null ? null : sanitize(next);
       } catch (err) {
-        capturedError = err;
-        return; // Abort transaction cleanly
+        capturedErr = err;
+        return undefined;
       }
     });
+    if (capturedErr) throw capturedErr;
+    if (!res.committed) throw new Error('Комната изменилась — повторите действие');
+    return normalizeRoom(res.snapshot.val());
+  }
 
-    if (capturedError) {
-      throw capturedError;
+  async dispatch(command, payload = {}) {
+    await this._init();
+    return this._runTx(this.roomCode, (r) => executeRoomCommand(r, this.uid, command, payload));
+  }
+
+  closeRoomAsHost() {
+    this.destroy();
+  }
+
+  destroy() {
+    if (this.unsub) {
+      this.unsub();
+      this.unsub = null;
     }
-    if (!result.committed) {
-      throw new Error('Комната не найдена или изменилась — повторите действие');
-    }
-    return normalizeRoom(result.snapshot.val());
+    this.roomCode = null;
+    this.room = null;
   }
 }
 
-export function createBackend(forceDemo = false) {
-  if (!forceDemo) {
-    const cfg = getActiveFirebaseConfig();
-    if (cfg) {
-      return new FirebaseRtdbBackend(cfg);
-    }
+export function createBackend(mode = 'p2p') {
+  if (mode === 'local') {
+    return new LocalTableBackend();
   }
-  return new LocalDemoBackend();
+  if (mode === 'firebase') {
+    const cfg = getActiveFirebaseConfig();
+    if (cfg) return new FirebaseRtdbBackend(cfg);
+  }
+  return new P2PBackend();
 }

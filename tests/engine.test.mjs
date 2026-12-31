@@ -318,3 +318,46 @@ test('QR generator and Firebase config snippet parser work cleanly', async () =>
   assert.equal(parsed.projectId, 'poker-babi');
 });
 
+test('Command dispatcher enforces host permissions and supports host_act_for_turn rescue', async () => {
+  const { executeRoomCommand } = await import('../js/commands.js');
+
+  let room = createRoomData('P2P9', 'host1', 'Никита');
+  room = executeRoomCommand(room, 'guest1', 'join', { name: 'Данил' });
+
+  // Guest cannot start hand
+  assert.throws(() => executeRoomCommand(room, 'guest1', 'start_hand'), /только ведущий/);
+
+  // Host starts hand (heads-up: host1 is Dealer/SB and acts first preflop)
+  room = executeRoomCommand(room, 'host1', 'start_hand');
+  assert.equal(room.state.turnUid, 'host1');
+
+  // Guest cannot act out of turn
+  assert.throws(
+    () => executeRoomCommand(room, 'guest1', 'bet', { action: 'call' }),
+    /ход другого игрока/
+  );
+
+  // Host calls -> now it's guest1's turn
+  room = executeRoomCommand(room, 'host1', 'bet', { action: 'call' });
+  assert.equal(room.state.turnUid, 'guest1');
+
+  // Guest cannot invoke host_act_for_turn
+  assert.throws(
+    () => executeRoomCommand(room, 'guest1', 'host_act_for_turn', { action: 'check' }),
+    /только ведущий/
+  );
+
+  // Host CAN rescue disconnected guest via host_act_for_turn!
+  room = executeRoomCommand(room, 'host1', 'host_act_for_turn', { action: 'check' });
+  assert.equal(room.state.street, 'flop');
+
+  // Guest cannot undo
+  assert.throws(() => executeRoomCommand(room, 'guest1', 'undo'), /только ведущий/);
+
+  // Host can undo
+  room = executeRoomCommand(room, 'host1', 'undo');
+  assert.equal(room.state.street, 'preflop');
+  assert.equal(room.state.turnUid, 'guest1');
+});
+
+

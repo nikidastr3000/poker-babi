@@ -6,52 +6,38 @@ import {
   STARTING_CHIPS,
   STREETS,
   STREET_LABELS,
-  addPlayerToRoom,
-  applyPlayerAction,
-  getAvailableActions,
-  movePlayerSeat,
-  removePlayerFromRoom,
-  rerollPenaltyDare,
-  resolvePenalty,
-  resolveShowdown,
-  startNewHand,
-  transferHost,
-  undoLastAction
+  getAvailableActions
 } from './engine.js';
-import {
-  DEFAULT_FIREBASE_CONFIG,
-  clearLocalFirebaseConfig,
-  getActiveFirebaseConfig,
-  hasValidConfig,
-  parseFirebaseConfigInput,
-  saveLocalFirebaseConfig
-} from './firebase-config.js';
+import { getActiveFirebaseConfig } from './firebase-config.js';
+import { getSavedHostRoom } from './p2p.js';
 import { createBackend } from './storage.js';
 import { renderQrSvg } from './qr.js';
 
-const SESSION_KEY = 'poker_babi_session_v1';
-const DEMO_NAMES = ['Аня', 'Боря', 'Вика', 'Дима', 'Лена', 'Макс', 'Оля', 'Петя'];
+const SESSION_KEY = 'poker_babi_session_v2';
+const LOCAL_SAMPLE_NAMES = ['Аня', 'Боря', 'Вика', 'Дима', 'Лена', 'Макс', 'Оля', 'Петя'];
 
 const ui = {
   backend: null,
-  forceDemo: false,
+  preferredMode: 'p2p', // 'p2p' | 'local' | 'firebase'
   roomCode: null,
   room: null,
-  unsubscribe: null,
+  connStatus: { state: 'idle', label: '', peersOnline: 0, wakeLocked: false },
   busy: false,
 
   // Home form state
   homeTab: 'join', // 'join' | 'create'
   playerName: '',
   joinCode: '',
+  localAddName: '',
 
   // Table UI transient state
   raiseOpen: false,
   raiseValue: BIG_BLIND,
+  hostProxyOpen: false, // Emergency: host acts for current player if their phone died
   showdownSelection: {}, // { [potId]: Set<uid> }
-  activeModal: null, // null | 'qr' | 'log' | 'settings' | 'firebase' | { type: 'penalty', targetUid }
+  activeModal: null, // null | 'qr' | 'log' | 'settings' | { type: 'penalty', targetUid }
   dismissedPenaltyKey: null,
-  demoAutoFollow: true,
+  localAutoFollow: true,
   lastNotifiedTurnKey: null
 };
 
@@ -75,9 +61,7 @@ const ICONS = {
   minus: '<path d="M5 12h14"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
   water: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>',
-  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>',
-  trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
-  host: '<circle cx="12" cy="8" r="4"/><path d="M6 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/>'
+  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>'
 };
 
 function icon(name, extraClass = '') {
@@ -163,25 +147,25 @@ function isHost() {
   return Boolean(ui.room && myUid() && ui.room.hostUid === myUid());
 }
 
+function isLocalMode() {
+  return ui.backend?.mode === 'local';
+}
+
 function getMe() {
   if (!ui.room || !myUid()) return null;
   return ui.room.state.players.find((p) => p.uid === myUid()) || null;
 }
 
-function initBackend(forceDemo = false) {
-  ui.forceDemo = forceDemo;
-  ui.backend = createBackend(forceDemo);
-}
-
-function buildRaisePresets(opts, me, potTotal) {
+function buildRaisePresets(opts, actor, potTotal) {
   const min = opts.minRaiseTo;
   const max = opts.maxRaiseTo;
   if (min >= max) {
     return [{ label: 'Ва-банк', value: max }];
   }
 
-  const halfPot = Math.max(min, Math.min(max, me.roundBet + Math.ceil(potTotal / 2)));
-  const fullPot = Math.max(min, Math.min(max, me.roundBet + potTotal));
+  const baseBet = actor?.roundBet || 0;
+  const halfPot = Math.max(min, Math.min(max, baseBet + Math.ceil(potTotal / 2)));
+  const fullPot = Math.max(min, Math.min(max, baseBet + potTotal));
 
   const candidates = [
     { label: 'Мин', value: min },
@@ -190,7 +174,7 @@ function buildRaisePresets(opts, me, potTotal) {
     { label: 'Ва-банк', value: max }
   ];
 
-  // Deduplicate by value while keeping Мин first and Ва-банк last
+  // Deduplicate by numeric value while keeping Мин first and Ва-банк last
   const byValue = new Map();
   for (const item of candidates) {
     if (!byValue.has(item.value)) {
@@ -202,13 +186,120 @@ function buildRaisePresets(opts, me, potTotal) {
 
   const list = Array.from(byValue.values()).sort((a, b) => a.value - b.value);
 
-  // If only Мин and Ва-банк remain with room in between, add a clean midpoint
+  // If only Мин and Ва-банк remain with room in between, insert a clean midpoint
   if (list.length === 2 && max - min >= 4) {
     const mid = Math.round((min + max) / 2);
     list.splice(1, 0, { label: `${mid}`, value: mid });
   }
 
   return list;
+}
+
+// ==================== BACKEND LIFECYCLE ====================
+
+function teardownBackend() {
+  if (ui.backend) {
+    ui.backend.destroy();
+    ui.backend = null;
+  }
+  ui.roomCode = null;
+  ui.room = null;
+  ui.connStatus = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false };
+  ui.raiseOpen = false;
+  ui.hostProxyOpen = false;
+  ui.showdownSelection = {};
+  ui.activeModal = null;
+  ui.dismissedPenaltyKey = null;
+}
+
+function createAndWireBackend(mode) {
+  teardownBackend();
+  const backend = createBackend(mode);
+  ui.backend = backend;
+  ui.connStatus = backend.getStatus();
+
+  backend.onStatus((status) => {
+    ui.connStatus = status;
+    render();
+  });
+
+  backend.onClosed((reason) => {
+    showToast(reason || 'Комната закрыта', 'info');
+    clearSessionRoom();
+    teardownBackend();
+    render();
+  });
+
+  backend.onState((room) => {
+    if (!room) {
+      clearSessionRoom();
+      teardownBackend();
+      render();
+      return;
+    }
+
+    const prevPhase = ui.room?.state?.phase;
+    const prevHand = ui.room?.state?.handNumber;
+    const prevTurn = ui.room?.state?.turnUid;
+    ui.room = room;
+    ui.roomCode = room.code;
+
+    // Single-phone mode: automatically follow active turn, and hand Showdown to host
+    if (backend.mode === 'local' && ui.localAutoFollow) {
+      if (
+        room.state.phase === 'betting' &&
+        room.state.turnUid &&
+        room.state.turnUid !== backend.getUid()
+      ) {
+        backend.setActiveUid(room.state.turnUid);
+      } else if (
+        room.state.phase === 'showdown' &&
+        room.hostUid &&
+        room.hostUid !== backend.getUid()
+      ) {
+        backend.setActiveUid(room.hostUid);
+      }
+    }
+
+    // Reset transient UI drawers when phase/hand/turn changes
+    if (prevPhase !== room.state.phase || prevHand !== room.state.handNumber) {
+      ui.raiseOpen = false;
+      ui.hostProxyOpen = false;
+      ui.showdownSelection = {};
+    } else if (prevTurn !== room.state.turnUid) {
+      ui.raiseOpen = false;
+      ui.hostProxyOpen = false;
+    }
+
+    // Haptic nudge when it becomes your turn
+    if (room.state.phase === 'betting' && room.state.turnUid === myUid()) {
+      const turnKey = `${room.state.handNumber}_${room.state.street}_${room.state.currentBet}_${room.updatedAt}`;
+      if (ui.lastNotifiedTurnKey !== turnKey) {
+        ui.lastNotifiedTurnKey = turnKey;
+        vibrate(30);
+      }
+    }
+
+    // Auto-open penalty modal for current user if a new penalty appears
+    const myPen = room.state.pendingPenalties?.[myUid()];
+    if (myPen) {
+      const penKey = `${myUid()}_${room.state.handNumber}_${myPen.type}`;
+      if (ui.dismissedPenaltyKey !== penKey && !ui.activeModal) {
+        ui.activeModal = { type: 'penalty', targetUid: myUid() };
+      }
+    } else if (
+      ui.activeModal &&
+      typeof ui.activeModal === 'object' &&
+      ui.activeModal.type === 'penalty' &&
+      !room.state.pendingPenalties?.[ui.activeModal.targetUid]
+    ) {
+      ui.activeModal = null;
+    }
+
+    render();
+  });
+
+  return backend;
 }
 
 async function runLocked(fn) {
@@ -226,89 +317,13 @@ async function runLocked(fn) {
   }
 }
 
-function leaveLocalSubscription() {
-  if (ui.unsubscribe) {
-    ui.unsubscribe();
-    ui.unsubscribe = null;
-  }
-  ui.roomCode = null;
-  ui.room = null;
-  ui.raiseOpen = false;
-  ui.showdownSelection = {};
-  ui.activeModal = null;
-  ui.dismissedPenaltyKey = null;
+// ==================== ROOM ACTIONS ====================
+
+function resolveLaunchMode() {
+  if (ui.preferredMode === 'local') return 'local';
+  if (getActiveFirebaseConfig()) return 'firebase';
+  return 'p2p';
 }
-
-function subscribeToRoom(code) {
-  if (ui.unsubscribe) ui.unsubscribe();
-  ui.roomCode = code.toUpperCase();
-  ui.unsubscribe = ui.backend.subscribeRoom(
-    ui.roomCode,
-    (room) => {
-      if (!room) {
-        showToast('Комната закрыта или не найдена', 'error');
-        clearSessionRoom();
-        leaveLocalSubscription();
-        render();
-        return;
-      }
-
-      const prevPhase = ui.room?.state?.phase;
-      const prevHand = ui.room?.state?.handNumber;
-      ui.room = room;
-
-      // Demo mode auto-follow active turn so testing on one phone is effortless
-      if (
-        ui.backend.mode === 'demo' &&
-        ui.demoAutoFollow &&
-        room.state.phase === 'betting' &&
-        room.state.turnUid &&
-        room.state.turnUid !== ui.backend.getUid()
-      ) {
-        ui.backend.setActiveUid(room.state.turnUid);
-      }
-
-      // Reset raise drawer & showdown picker on phase/hand transitions
-      if (prevPhase !== room.state.phase || prevHand !== room.state.handNumber) {
-        ui.raiseOpen = false;
-        ui.showdownSelection = {};
-      }
-
-      // Haptic ping when it becomes your turn
-      if (room.state.phase === 'betting' && room.state.turnUid === myUid()) {
-        const turnKey = `${room.state.handNumber}_${room.state.street}_${room.state.currentBet}_${room.updatedAt}`;
-        if (ui.lastNotifiedTurnKey !== turnKey) {
-          ui.lastNotifiedTurnKey = turnKey;
-          vibrate(30);
-        }
-      }
-
-      // Auto-open penalty modal for current user if a new penalty appears
-      const myPen = room.state.pendingPenalties?.[myUid()];
-      if (myPen) {
-        const penKey = `${myUid()}_${room.state.handNumber}_${myPen.type}`;
-        if (ui.dismissedPenaltyKey !== penKey && !ui.activeModal) {
-          ui.activeModal = { type: 'penalty', targetUid: myUid() };
-        }
-      } else if (
-        ui.activeModal &&
-        typeof ui.activeModal === 'object' &&
-        ui.activeModal.type === 'penalty' &&
-        !room.state.pendingPenalties?.[ui.activeModal.targetUid]
-      ) {
-        ui.activeModal = null;
-      }
-
-      render();
-    },
-    (err) => {
-      console.error('RTDB subscribe error:', err);
-      showToast('Ошибка подключения к Firebase. Проверьте правила доступа.', 'error');
-    }
-  );
-}
-
-// ==================== ACTIONS ====================
 
 async function handleCreateRoom() {
   const name = ui.playerName.trim();
@@ -316,16 +331,17 @@ async function handleCreateRoom() {
     showToast('Введите ваше имя', 'error');
     return;
   }
+  const mode = resolveLaunchMode();
   await runLocked(async () => {
-    await ui.backend.init();
-    const room = await ui.backend.createRoom(name);
+    const backend = createAndWireBackend(mode);
+    const room = await backend.createRoom(name);
     saveSession({
       playerName: name,
       roomCode: room.code,
-      mode: ui.backend.mode
+      role: 'host',
+      mode
     });
-    subscribeToRoom(room.code);
-    showToast(`Комната ${room.code} создана`, 'success');
+    showToast(`Стол ${room.code} открыт`, 'success');
   });
 }
 
@@ -337,26 +353,20 @@ async function handleJoinRoom(overrideCode = null) {
     return;
   }
   if (code.length < 4) {
-    showToast('Введите код комнаты (4 символа)', 'error');
+    showToast('Введите 4-значный код комнаты', 'error');
     return;
   }
+  const mode = getActiveFirebaseConfig() ? 'firebase' : 'p2p';
   await runLocked(async () => {
-    await ui.backend.init();
-    const existing = await ui.backend.getRoom(code);
-    if (!existing) {
-      throw new Error(`Комната ${code} не найдена`);
-    }
-    const uid = ui.backend.getUid();
-    const alreadyIn = existing.state.players.some((p) => p.uid === uid);
-    if (!alreadyIn) {
-      await ui.backend.updateRoom(code, (r) => addPlayerToRoom(r, uid, name));
-    }
+    const backend = createAndWireBackend(mode);
+    await backend.joinRoom(code, name);
     saveSession({
       playerName: name,
       roomCode: code,
-      mode: ui.backend.mode
+      role: 'guest',
+      mode
     });
-    subscribeToRoom(code);
+    showToast(`Вы за столом ${code}`, 'success');
   });
 }
 
@@ -364,43 +374,39 @@ async function handleResumeSession() {
   const session = loadSession();
   if (!session?.roomCode) return;
   ui.playerName = session.playerName || ui.playerName;
-  if (session.mode === 'demo' && !getActiveFirebaseConfig()) {
-    initBackend(true);
-  }
+  const mode = session.mode || resolveLaunchMode();
+
   await runLocked(async () => {
-    await ui.backend.init();
-    const room = await ui.backend.getRoom(session.roomCode);
-    if (!room) {
-      clearSessionRoom();
-      throw new Error(`Комната ${session.roomCode} уже не существует`);
+    const backend = createAndWireBackend(mode);
+    if (session.role === 'host') {
+      await backend.resumeHostRoom(session.roomCode);
+      showToast(`Стол ${session.roomCode} восстановлен`, 'success');
+    } else {
+      await backend.joinRoom(session.roomCode, session.playerName || 'Игрок');
+      showToast(`Снова за столом ${session.roomCode}`, 'success');
     }
-    const uid = ui.backend.getUid();
-    const me = room.state.players.find((p) => p.uid === uid);
-    if (!me && session.playerName) {
-      await ui.backend.updateRoom(session.roomCode, (r) =>
-        addPlayerToRoom(r, uid, session.playerName)
-      );
-    }
-    subscribeToRoom(session.roomCode);
   });
 }
 
-async function mutateRoom(fn, successMsg = null) {
-  if (!ui.roomCode) return;
+async function dispatchCmd(command, payload = {}, successMsg = null, overrideActorUid = null) {
+  if (!ui.backend || !ui.roomCode) return;
   await runLocked(async () => {
-    await ui.backend.updateRoom(ui.roomCode, fn);
+    await ui.backend.dispatch(command, payload, overrideActorUid);
     if (successMsg) showToast(successMsg, 'success');
   });
 }
 
-async function handleAddDemoBot() {
-  if (ui.backend.mode !== 'demo' || !ui.room) return;
+async function handleAddLocalPlayer(customName = null) {
+  if (!isLocalMode() || !ui.room) return;
   const existingNames = new Set(ui.room.state.players.map((p) => p.name.toLowerCase()));
+  const trimmed = (customName || ui.localAddName || '').trim();
   const nextName =
-    DEMO_NAMES.find((n) => !existingNames.has(n.toLowerCase())) ||
+    trimmed ||
+    LOCAL_SAMPLE_NAMES.find((n) => !existingNames.has(n.toLowerCase())) ||
     `Игрок ${ui.room.state.players.length + 1}`;
-  const botUid = 'demo_bot_' + Math.random().toString(36).slice(2, 8);
-  await mutateRoom((r) => addPlayerToRoom(r, botUid, nextName), `${nextName} за столом`);
+  const botUid = 'local_p_' + Math.random().toString(36).slice(2, 8);
+  ui.localAddName = '';
+  await dispatchCmd('join', { name: nextName }, `${nextName} за столом`, botUid);
 }
 
 async function handleCopyInvite() {
@@ -414,10 +420,11 @@ async function handleCopyInvite() {
   }
 }
 
-async function handleBetAction(action, raiseTo = null) {
-  const uid = myUid();
+async function handleBetAction(action, raiseTo = null, asHostProxy = false) {
   ui.raiseOpen = false;
-  await mutateRoom((r) => applyPlayerAction(r, uid, action, raiseTo));
+  ui.hostProxyOpen = false;
+  const cmd = asHostProxy ? 'host_act_for_turn' : 'bet';
+  await dispatchCmd(cmd, { action, raiseTo });
 }
 
 async function handleConfirmShowdown() {
@@ -427,7 +434,7 @@ async function handleConfirmShowdown() {
     const sel = ui.showdownSelection[pot.id];
     winnersByPotId[pot.id] = sel ? Array.from(sel) : [];
   }
-  await mutateRoom((r) => resolveShowdown(r, myUid(), winnersByPotId));
+  await dispatchCmd('resolve_showdown', { winnersByPotId });
 }
 
 // ==================== RENDERING ====================
@@ -455,20 +462,23 @@ function renderConnecting() {
     </section>
   `;
   document.getElementById('btn-cancel-connect')?.addEventListener('click', () => {
-    leaveLocalSubscription();
+    teardownBackend();
     render();
   });
 }
 
+function canResumeSavedSession(session) {
+  if (!session?.roomCode) return false;
+  if (session.mode === 'p2p' && session.role === 'host') {
+    return Boolean(getSavedHostRoom(session.roomCode));
+  }
+  return true;
+}
+
 function renderHome() {
-  const activeCfg = getActiveFirebaseConfig();
-  const isRepoCfg = hasValidConfig(DEFAULT_FIREBASE_CONFIG);
-  const isFirebaseActive = ui.backend?.mode === 'firebase';
   const session = loadSession();
-  const canResume =
-    session?.roomCode &&
-    ((session.mode === 'demo' && !isFirebaseActive) ||
-      (session.mode === 'firebase' && isFirebaseActive));
+  const canResume = canResumeSavedSession(session);
+  const isLocal = ui.preferredMode === 'local';
 
   appEl.innerHTML = `
     <section class="home-view">
@@ -487,7 +497,7 @@ function renderHome() {
         <div class="resume-bar">
           <div class="resume-info">
             <strong>Вернуться в <span class="mono">${escapeHtml(session.roomCode)}</span></strong>
-            <span>${escapeHtml(session.playerName || 'Игрок')}</span>
+            <span>${session.role === 'host' ? 'Ведущий' : 'Игрок'} · ${escapeHtml(session.playerName || 'Игрок')}</span>
           </div>
           <button id="btn-resume" class="btn btn-sm btn-primary" ${ui.busy ? 'disabled' : ''}>Войти</button>
         </div>
@@ -496,18 +506,24 @@ function renderHome() {
       }
 
       <div class="entry-panel">
-        <div class="tab-switch" role="tablist">
-          <button id="tab-join" type="button" role="tab" aria-selected="${ui.homeTab === 'join'}" class="${ui.homeTab === 'join' ? 'active' : ''}">
-            Войти
-          </button>
-          <button id="tab-create" type="button" role="tab" aria-selected="${ui.homeTab === 'create'}" class="${ui.homeTab === 'create' ? 'active' : ''}">
-            Создать
-          </button>
-        </div>
+        ${
+          !isLocal
+            ? `
+          <div class="tab-switch" role="tablist">
+            <button id="tab-join" type="button" role="tab" aria-selected="${ui.homeTab === 'join'}" class="${ui.homeTab === 'join' ? 'active' : ''}">
+              Войти
+            </button>
+            <button id="tab-create" type="button" role="tab" aria-selected="${ui.homeTab === 'create'}" class="${ui.homeTab === 'create' ? 'active' : ''}">
+              Создать
+            </button>
+          </div>
+        `
+            : ''
+        }
 
         <form id="home-form" class="entry-form" novalidate>
           <div class="field">
-            <label for="input-name">Имя за столом</label>
+            <label for="input-name">${isLocal ? 'Имя ведущего' : 'Имя за столом'}</label>
             <input
               id="input-name"
               class="input"
@@ -520,7 +536,7 @@ function renderHome() {
           </div>
 
           ${
-            ui.homeTab === 'join'
+            !isLocal && ui.homeTab === 'join'
               ? `
             <div class="field">
               <label for="input-code">Код комнаты</label>
@@ -541,11 +557,28 @@ function renderHome() {
           `
               : `
             <button id="btn-submit-create" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
-              ${ui.busy ? '<span class="spinner" aria-hidden="true"></span>Создаём комнату…' : 'Создать комнату'}
+              ${
+                ui.busy
+                  ? '<span class="spinner" aria-hidden="true"></span>Открываем стол…'
+                  : isLocal
+                    ? 'Открыть стол на этом телефоне'
+                    : 'Создать комнату'
+              }
             </button>
           `
           }
         </form>
+      </div>
+
+      <div class="mode-selector" role="radiogroup" aria-label="Режим игры">
+        <button id="mode-p2p" class="mode-option ${!isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${!isLocal}">
+          <strong>У каждого свой телефон</strong>
+          <span>Телефон ведущего держит стол — без регистрации и настроек</span>
+        </button>
+        <button id="mode-local" class="mode-option ${isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${isLocal}">
+          <strong>Один телефон на столе</strong>
+          <span>Все ходят с одного экрана — работает даже без интернета</span>
+        </button>
       </div>
 
       <details class="rules-disclosure">
@@ -572,23 +605,6 @@ function renderHome() {
           </div>
         </dl>
       </details>
-
-      <footer class="connection-footer">
-        <span class="conn-status">
-          <span class="status-dot ${isFirebaseActive ? 'online' : 'demo'}" aria-hidden="true"></span>
-          <span>${isFirebaseActive ? 'Firebase онлайн' : 'Демо-режим'}</span>
-        </span>
-        <div class="conn-actions">
-          ${
-            activeCfg && !isRepoCfg
-              ? `<button id="btn-toggle-mode" type="button" class="btn-link">${isFirebaseActive ? 'В демо' : 'Онлайн'}</button>`
-              : ''
-          }
-          <button id="btn-open-firebase-modal" type="button" class="btn-link">
-            ${activeCfg ? 'Настроить Firebase' : 'Подключить Firebase'}
-          </button>
-        </div>
-      </footer>
     </section>
   `;
 
@@ -600,6 +616,14 @@ function renderHome() {
     ui.homeTab = 'create';
     render();
   });
+  document.getElementById('mode-p2p')?.addEventListener('click', () => {
+    ui.preferredMode = 'p2p';
+    render();
+  });
+  document.getElementById('mode-local')?.addEventListener('click', () => {
+    ui.preferredMode = 'local';
+    render();
+  });
   document.getElementById('input-name')?.addEventListener('input', (e) => {
     ui.playerName = e.target.value;
   });
@@ -609,30 +633,38 @@ function renderHome() {
   });
   document.getElementById('home-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (ui.homeTab === 'join') handleJoinRoom();
+    if (!isLocal && ui.homeTab === 'join') handleJoinRoom();
     else handleCreateRoom();
   });
   document.getElementById('btn-resume')?.addEventListener('click', handleResumeSession);
-  document.getElementById('btn-open-firebase-modal')?.addEventListener('click', () => {
-    ui.activeModal = 'firebase';
-    renderModal();
-  });
-  document.getElementById('btn-toggle-mode')?.addEventListener('click', () => {
-    initBackend(!ui.forceDemo);
-    render();
-  });
 }
 
 function renderTopbar(contextText) {
   const undoCount = ui.room?.history?.length || 0;
+  const st = ui.connStatus || {};
+  const dotClass =
+    st.state === 'connected'
+      ? 'dot-ok'
+      : st.state === 'reconnecting' || st.state === 'connecting'
+        ? 'dot-warn'
+        : 'dot-off';
+
   return `
     <header class="topbar">
       <div class="topbar-left">
         <button id="btn-room-pill" class="room-pill" title="Код комнаты и QR" aria-label="Код комнаты ${escapeHtml(ui.room.code)} и QR-код">
+          <span class="conn-dot ${dotClass}" aria-hidden="true"></span>
           <span>${escapeHtml(ui.room.code)}</span>
-          ${icon('qr', 'icon-sm')}
+          ${!isLocalMode() ? icon('qr', 'icon-sm') : ''}
         </button>
         <span class="topbar-context">${escapeHtml(contextText)}</span>
+        ${
+          st.state === 'reconnecting'
+            ? '<span class="reconn-badge">Связь…</span>'
+            : ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0
+              ? `<span class="peers-badge tabular">+${st.peersOnline}</span>`
+              : ''
+        }
       </div>
       <div class="topbar-actions">
         ${
@@ -650,16 +682,16 @@ function renderTopbar(contextText) {
   `;
 }
 
-function renderDemoBar() {
-  if (ui.backend?.mode !== 'demo' || !ui.room) return '';
+function renderLocalSwitcherBar() {
+  if (!isLocalMode() || !ui.room) return '';
   const players = ui.room.state.players;
   const activeUid = myUid();
   return `
     <div class="demo-strip">
       <div class="demo-strip-head">
-        <span class="demo-label">Демо · выбор экрана</span>
+        <span class="demo-label">Один телефон · активный игрок</span>
         <label class="demo-autofollow">
-          <input id="chk-demo-autofollow" type="checkbox" ${ui.demoAutoFollow ? 'checked' : ''} />
+          <input id="chk-local-autofollow" type="checkbox" ${ui.localAutoFollow ? 'checked' : ''} />
           Авто-ход
         </label>
       </div>
@@ -669,7 +701,7 @@ function renderDemoBar() {
             (p) => `
           <button
             class="demo-player-chip ${p.uid === activeUid ? 'active' : ''}"
-            data-demo-uid="${escapeHtml(p.uid)}"
+            data-local-uid="${escapeHtml(p.uid)}"
           >
             ${p.isHost ? '<span class="demo-host-dot" aria-hidden="true"></span>' : ''}${escapeHtml(p.name)}
           </button>
@@ -687,7 +719,7 @@ function bindTopbarEvents() {
     renderModal();
   });
   document.getElementById('btn-top-undo')?.addEventListener('click', () => {
-    mutateRoom((r) => undoLastAction(r, myUid()), 'Последний шаг отменён');
+    dispatchCmd('undo', {}, 'Последний шаг отменён');
   });
   document.getElementById('btn-top-log')?.addEventListener('click', () => {
     ui.activeModal = 'log';
@@ -697,13 +729,13 @@ function bindTopbarEvents() {
     ui.activeModal = 'settings';
     renderModal();
   });
-  document.getElementById('chk-demo-autofollow')?.addEventListener('change', (e) => {
-    ui.demoAutoFollow = e.target.checked;
+  document.getElementById('chk-local-autofollow')?.addEventListener('change', (e) => {
+    ui.localAutoFollow = e.target.checked;
   });
-  document.querySelectorAll('[data-demo-uid]').forEach((btn) => {
+  document.querySelectorAll('[data-local-uid]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const targetUid = btn.getAttribute('data-demo-uid');
-      ui.demoAutoFollow = false;
+      const targetUid = btn.getAttribute('data-local-uid');
+      ui.localAutoFollow = false;
       ui.backend.setActiveUid(targetUid);
       render();
     });
@@ -714,25 +746,37 @@ function renderLobby() {
   const players = ui.room.state.players;
   const host = isHost();
   const canStart = players.length >= 2;
+  const p2pHost = ui.backend?.mode === 'p2p' && host;
 
   appEl.innerHTML = `
     ${renderTopbar('Лобби')}
-    ${renderDemoBar()}
+    ${renderLocalSwitcherBar()}
     <section class="lobby-body">
-      <div class="invite-hero">
-        <span class="invite-label">Код комнаты</span>
-        <div class="invite-code-big">${escapeHtml(ui.room.code)}</div>
-        <div class="invite-btns">
-          <button id="btn-copy-link" class="btn btn-sm btn-secondary">
-            ${icon('copy', 'icon-sm')}
-            <span>Ссылка</span>
-          </button>
-          <button id="btn-show-qr" class="btn btn-sm btn-secondary">
-            ${icon('qr', 'icon-sm')}
-            <span>QR-код</span>
-          </button>
+      ${
+        !isLocalMode()
+          ? `
+        <div class="invite-hero">
+          <span class="invite-label">Код комнаты</span>
+          <div class="invite-code-big">${escapeHtml(ui.room.code)}</div>
+          <div class="invite-btns">
+            <button id="btn-copy-link" class="btn btn-sm btn-secondary">
+              ${icon('copy', 'icon-sm')}
+              <span>Ссылка</span>
+            </button>
+            <button id="btn-show-qr" class="btn btn-sm btn-secondary">
+              ${icon('qr', 'icon-sm')}
+              <span>QR-код</span>
+            </button>
+          </div>
+          ${
+            p2pHost
+              ? '<p class="host-keep-tip">Ваш телефон держит стол — не закрывайте вкладку во время игры.</p>'
+              : ''
+          }
         </div>
-      </div>
+      `
+          : ''
+      }
 
       <div class="roster-panel">
         <div class="roster-head">
@@ -781,11 +825,23 @@ function renderLobby() {
         }
 
         ${
-          ui.backend.mode === 'demo'
-            ? `<button id="btn-add-demo-bot" class="roster-add-demo" ${ui.busy ? 'disabled' : ''}>
-                 ${icon('plus', 'icon-sm')}
-                 <span>Добавить тестового игрока</span>
-               </button>`
+          isLocalMode()
+            ? `
+          <div class="add-local-row">
+            <input
+              id="input-local-player"
+              class="input input-sm"
+              type="text"
+              maxlength="20"
+              placeholder="Имя друга"
+              value="${escapeHtml(ui.localAddName)}"
+            />
+            <button id="btn-add-local-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>
+              ${icon('plus', 'icon-sm')}
+              <span>Добавить</span>
+            </button>
+          </div>
+        `
             : ''
         }
       </div>
@@ -814,27 +870,33 @@ function renderLobby() {
     ui.activeModal = 'qr';
     renderModal();
   });
-  document.getElementById('btn-add-demo-bot')?.addEventListener('click', handleAddDemoBot);
+  document.getElementById('input-local-player')?.addEventListener('input', (e) => {
+    ui.localAddName = e.target.value;
+  });
+  document.getElementById('input-local-player')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddLocalPlayer();
+    }
+  });
+  document.getElementById('btn-add-local-player')?.addEventListener('click', () => handleAddLocalPlayer());
   document.getElementById('btn-start-game')?.addEventListener('click', () => {
-    mutateRoom((r) => startNewHand(r, myUid()));
+    dispatchCmd('start_hand');
   });
 
   document.querySelectorAll('[data-move-up]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const uid = btn.getAttribute('data-move-up');
-      mutateRoom((r) => movePlayerSeat(r, uid, -1, myUid()));
+      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-move-up'), direction: -1 });
     });
   });
   document.querySelectorAll('[data-move-down]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const uid = btn.getAttribute('data-move-down');
-      mutateRoom((r) => movePlayerSeat(r, uid, 1, myUid()));
+      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-move-down'), direction: 1 });
     });
   });
   document.querySelectorAll('[data-remove-uid]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const uid = btn.getAttribute('data-remove-uid');
-      mutateRoom((r) => removePlayerFromRoom(r, uid, myUid()));
+      dispatchCmd('remove_player', { targetUid: btn.getAttribute('data-remove-uid') });
     });
   });
 }
@@ -878,12 +940,15 @@ function renderStatusText(state, isMyTurn, opts) {
 function renderTable() {
   const state = ui.room.state;
   const uid = myUid();
+  const host = isHost();
   const isMyTurn = state.phase === 'betting' && state.turnUid === uid;
+  const actingAsProxy = Boolean(host && !isMyTurn && state.phase === 'betting' && ui.hostProxyOpen && state.turnUid);
+  const effectiveActorUid = actingAsProxy ? state.turnUid : uid;
+
   const myPenalty = state.pendingPenalties?.[uid] || null;
   const allPenalties = Object.values(state.pendingPenalties || {});
 
-  // Ensure raiseValue stays clamped inside valid range
-  const opts = getAvailableActions(state, uid);
+  const opts = getAvailableActions(state, effectiveActorUid);
   if (opts.canRaise) {
     if (ui.raiseValue < opts.minRaiseTo || ui.raiseValue > opts.maxRaiseTo) {
       ui.raiseValue = opts.minRaiseTo;
@@ -892,7 +957,7 @@ function renderTable() {
 
   appEl.innerHTML = `
     ${renderTopbar(`Раздача #${state.handNumber}`)}
-    ${renderDemoBar()}
+    ${renderLocalSwitcherBar()}
 
     <section class="table-body">
       <div class="table-stage">
@@ -947,12 +1012,12 @@ function renderTable() {
     </section>
 
     <footer class="action-dock">
-      ${renderActionDock(state, opts, allPenalties)}
+      ${renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveActorUid)}
     </footer>
   `;
 
   bindTopbarEvents();
-  bindTableEvents(state, opts);
+  bindTableEvents(state, opts, actingAsProxy);
 }
 
 function renderPlayerRow(p, idx, state, uid) {
@@ -1024,49 +1089,49 @@ function renderPlayerRow(p, idx, state, uid) {
   `;
 }
 
-function renderActionDock(state, opts, allPenalties) {
+function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveActorUid) {
   const host = isHost();
 
   // 1. BETTING PHASE
   if (state.phase === 'betting') {
+    const turnPlayer = state.players.find((p) => p.uid === state.turnUid);
+
     if (!opts.isMyTurn) {
-      const turnPlayer = state.players.find((p) => p.uid === state.turnUid);
       return `
         <div class="waiting-bar">
           <span class="waiting-text">Ходит ${escapeHtml(turnPlayer?.name || 'игрок')}…</span>
-          ${
-            host && ui.room.history.length > 0
-              ? `<button id="btn-dock-undo" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отменить</span></button>`
-              : ''
-          }
+          <div class="waiting-actions">
+            ${
+              host && !isLocalMode()
+                ? `<button id="btn-host-proxy-open" class="btn btn-sm btn-ghost" title="Если телефон игрока разрядился">За игрока</button>`
+                : ''
+            }
+            ${
+              host && ui.room.history.length > 0
+                ? `<button id="btn-dock-undo" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>`
+                : ''
+            }
+          </div>
         </div>
       `;
     }
 
-    const me = getMe();
+    const actor = state.players.find((p) => p.uid === effectiveActorUid) || getMe();
     const raiseBtnLabel = state.currentBet === 0 ? 'Ставка' : 'Повысить';
-    const presets = opts.canRaise ? buildRaisePresets(opts, me, state.potTotal) : [];
+    const presets = opts.canRaise ? buildRaisePresets(opts, actor, state.potTotal) : [];
 
-    // Middle mutually-exclusive button: either Check OR Call (never both!)
-    const middleBtn = opts.canCheck
-      ? `<button id="btn-act-check" class="btn btn-call" ${ui.busy ? 'disabled' : ''}>Чек</button>`
-      : `<button id="btn-act-call" class="btn btn-call tabular" ${!opts.canCall || ui.busy ? 'disabled' : ''}>${
-          opts.isCallAllIn ? `Колл ${opts.callAmount} · Ва-банк` : `Колл ${opts.callAmount}`
-        }</button>`;
-
-    // Right slot: Raise when allowed, All-in when player can shove but not min-raise,
-    // or omitted when Call itself is already an all-in (prevents duplicate button!)
-    let rightBtn = '';
-    if (opts.canRaise) {
-      rightBtn = `<button id="btn-act-raise" class="btn btn-primary ${ui.raiseOpen ? 'active' : ''}" ${ui.busy ? 'disabled' : ''}>${raiseBtnLabel}</button>`;
-    } else if (!opts.isCallAllIn && opts.canAllIn) {
-      rightBtn = `<button id="btn-act-allin" class="btn btn-danger tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк (${opts.allInAmount})</button>`;
-    }
-
-    const primaryRowClass = rightBtn ? 'bet-primary-row' : 'bet-primary-row two-col';
+    const proxyBanner = actingAsProxy
+      ? `
+        <div class="proxy-banner">
+          <span>Ход за игрока: <strong>${escapeHtml(actor?.name || '')}</strong></span>
+          <button id="btn-host-proxy-close" type="button" class="btn btn-sm btn-ghost">Скрыть</button>
+        </div>
+      `
+      : '';
 
     if (ui.raiseOpen && opts.canRaise) {
       return `
+        ${proxyBanner}
         <div class="raise-drawer">
           <div class="raise-top">
             <span>${state.currentBet === 0 ? 'Размер ставки' : 'Повысить до'}</span>
@@ -1109,7 +1174,26 @@ function renderActionDock(state, opts, allPenalties) {
       `;
     }
 
+    // Middle mutually-exclusive button: either Check OR Call (never both!)
+    const middleBtn = opts.canCheck
+      ? `<button id="btn-act-check" class="btn btn-call" ${ui.busy ? 'disabled' : ''}>Чек</button>`
+      : `<button id="btn-act-call" class="btn btn-call tabular" ${!opts.canCall || ui.busy ? 'disabled' : ''}>${
+          opts.isCallAllIn ? `Колл ${opts.callAmount} · Ва-банк` : `Колл ${opts.callAmount}`
+        }</button>`;
+
+    // Right slot: Raise when allowed, All-in when player can shove but not min-raise,
+    // or omitted when Call itself is already an all-in (prevents duplicate button!)
+    let rightBtn = '';
+    if (opts.canRaise) {
+      rightBtn = `<button id="btn-act-raise" class="btn btn-primary" ${ui.busy ? 'disabled' : ''}>${raiseBtnLabel}</button>`;
+    } else if (!opts.isCallAllIn && opts.canAllIn) {
+      rightBtn = `<button id="btn-act-allin" class="btn btn-danger tabular" ${ui.busy ? 'disabled' : ''}>Ва-банк (${opts.allInAmount})</button>`;
+    }
+
+    const primaryRowClass = rightBtn ? 'bet-primary-row' : 'bet-primary-row two-col';
+
     return `
+      ${proxyBanner}
       <div class="${primaryRowClass}">
         <button id="btn-act-fold" class="btn btn-secondary" ${!opts.canFold || ui.busy ? 'disabled' : ''}>Пас</button>
         ${middleBtn}
@@ -1240,7 +1324,7 @@ function renderActionDock(state, opts, allPenalties) {
   `;
 }
 
-function bindTableEvents(state, opts) {
+function bindTableEvents(state, opts, actingAsProxy) {
   document.getElementById('btn-open-my-penalty')?.addEventListener('click', () => {
     ui.activeModal = { type: 'penalty', targetUid: myUid() };
     renderModal();
@@ -1258,11 +1342,21 @@ function bindTableEvents(state, opts) {
     });
   });
 
+  document.getElementById('btn-host-proxy-open')?.addEventListener('click', () => {
+    ui.hostProxyOpen = true;
+    render();
+  });
+  document.getElementById('btn-host-proxy-close')?.addEventListener('click', () => {
+    ui.hostProxyOpen = false;
+    ui.raiseOpen = false;
+    render();
+  });
+
   // Betting actions
-  document.getElementById('btn-act-fold')?.addEventListener('click', () => handleBetAction('fold'));
-  document.getElementById('btn-act-check')?.addEventListener('click', () => handleBetAction('check'));
-  document.getElementById('btn-act-call')?.addEventListener('click', () => handleBetAction('call'));
-  document.getElementById('btn-act-allin')?.addEventListener('click', () => handleBetAction('all_in'));
+  document.getElementById('btn-act-fold')?.addEventListener('click', () => handleBetAction('fold', null, actingAsProxy));
+  document.getElementById('btn-act-check')?.addEventListener('click', () => handleBetAction('check', null, actingAsProxy));
+  document.getElementById('btn-act-call')?.addEventListener('click', () => handleBetAction('call', null, actingAsProxy));
+  document.getElementById('btn-act-allin')?.addEventListener('click', () => handleBetAction('all_in', null, actingAsProxy));
 
   document.getElementById('btn-act-raise')?.addEventListener('click', () => {
     ui.raiseOpen = !ui.raiseOpen;
@@ -1308,7 +1402,7 @@ function bindTableEvents(state, opts) {
     render();
   });
   document.getElementById('btn-raise-confirm')?.addEventListener('click', () => {
-    handleBetAction('raise', ui.raiseValue);
+    handleBetAction('raise', ui.raiseValue, actingAsProxy);
   });
 
   // Showdown winner selection
@@ -1328,10 +1422,10 @@ function bindTableEvents(state, opts) {
 
   document.getElementById('btn-confirm-showdown')?.addEventListener('click', handleConfirmShowdown);
   document.getElementById('btn-next-hand')?.addEventListener('click', () => {
-    mutateRoom((r) => startNewHand(r, myUid()));
+    dispatchCmd('start_hand');
   });
   document.getElementById('btn-dock-undo')?.addEventListener('click', () => {
-    mutateRoom((r) => undoLastAction(r, myUid()), 'Последний шаг отменён');
+    dispatchCmd('undo', {}, 'Последний шаг отменён');
   });
 }
 
@@ -1400,6 +1494,7 @@ function renderModal() {
     const host = isHost();
     const otherPlayers = ui.room.state.players.filter((p) => p.uid !== myUid());
     const canReorder = host && (ui.room.state.phase === 'lobby' || ui.room.state.phase === 'hand_over');
+    const canTransferHost = host && otherPlayers.length > 0 && ui.backend?.mode !== 'p2p';
 
     content = `
       <div class="modal-header">
@@ -1408,7 +1503,21 @@ function renderModal() {
       </div>
 
       ${
-        host && otherPlayers.length > 0
+        ui.backend?.mode === 'p2p'
+          ? `
+        <div class="p2p-status-box">
+          ${
+            host
+              ? `Ваш телефон держит комнату <strong>${escapeHtml(ui.room.code)}</strong> (подключено друзей: ${ui.connStatus.peersOnline || 0}).${ui.connStatus.wakeLocked ? ' Экран не гаснет автоматически.' : ''}`
+              : `Подключено напрямую к телефону ведущего (${escapeHtml(ui.connStatus.label || 'онлайн')}).`
+          }
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        canTransferHost
           ? `
         <div class="settings-section">
           <h3>Передать права ведущего</h3>
@@ -1468,32 +1577,16 @@ function renderModal() {
           .join('')}
       </div>
 
-      <button id="btn-leave-room" class="btn btn-danger-outline btn-full">Выйти из комнаты</button>
-    `;
-  } else if (ui.activeModal === 'firebase') {
-    const current = getActiveFirebaseConfig();
-    const isRepo = hasValidConfig(DEFAULT_FIREBASE_CONFIG);
-    content = `
-      <div class="modal-header">
-        <h2>Подключение Firebase</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
+      <div class="settings-actions">
+        ${
+          host && ui.backend?.mode === 'p2p'
+            ? `
+          <button id="btn-close-room-host" class="btn btn-danger btn-full">Закрыть стол для всех</button>
+          <button id="btn-leave-room" class="btn btn-ghost btn-full">Свернуть на главную (стол сохранится)</button>
+        `
+            : '<button id="btn-leave-room" class="btn btn-danger-outline btn-full">Выйти из комнаты</button>'
+        }
       </div>
-      <p class="modal-desc">
-        Вставьте блок <code>firebaseConfig = { ... }</code> из Firebase Console (Project Settings → Web App).
-        Он сохранится в браузере, либо пропишите его в <code>js/firebase-config.js</code>.
-      </p>
-      <div class="field">
-        <label for="textarea-firebase-cfg">Конфиг Firebase (JSON или JS-объект)</label>
-        <textarea id="textarea-firebase-cfg" class="textarea" placeholder='const firebaseConfig = {\n  apiKey: "...",\n  databaseURL: "https://...-default-rtdb.europe-west1.firebasedatabase.app",\n  ...\n};'>${
-          current ? escapeHtml(JSON.stringify(current, null, 2)) : ''
-        }</textarea>
-      </div>
-      <button id="btn-save-firebase" class="btn btn-primary btn-full">Сохранить и включить онлайн</button>
-      ${
-        current && !isRepo
-          ? '<button id="btn-clear-firebase" class="btn btn-ghost btn-full">Сбросить локальный конфиг</button>'
-          : ''
-      }
     `;
   } else if (typeof ui.activeModal === 'object' && ui.activeModal.type === 'penalty' && ui.room) {
     const targetUid = ui.activeModal.targetUid;
@@ -1605,64 +1698,48 @@ function renderModal() {
 
   document.querySelectorAll('[data-transfer-host]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const targetUid = btn.getAttribute('data-transfer-host');
-      await mutateRoom((r) => transferHost(r, targetUid, myUid()), 'Права ведущего переданы');
+      await dispatchCmd('transfer_host', { newHostUid: btn.getAttribute('data-transfer-host') }, 'Права ведущего переданы');
       closeModal();
     });
   });
 
   document.querySelectorAll('[data-set-up]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const targetUid = btn.getAttribute('data-set-up');
-      mutateRoom((r) => movePlayerSeat(r, targetUid, -1, myUid()));
+      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-set-up'), direction: -1 });
     });
   });
 
   document.querySelectorAll('[data-set-down]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const targetUid = btn.getAttribute('data-set-down');
-      mutateRoom((r) => movePlayerSeat(r, targetUid, 1, myUid()));
+      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-set-down'), direction: 1 });
     });
   });
 
-  document.getElementById('btn-leave-room')?.addEventListener('click', () => {
+  document.getElementById('btn-close-room-host')?.addEventListener('click', () => {
+    ui.backend?.closeRoomAsHost();
     clearSessionRoom();
-    leaveLocalSubscription();
+    teardownBackend();
     render();
+    showToast('Стол закрыт');
   });
 
-  document.getElementById('btn-save-firebase')?.addEventListener('click', () => {
-    const raw = document.getElementById('textarea-firebase-cfg')?.value || '';
-    try {
-      const parsed = parseFirebaseConfigInput(raw);
-      saveLocalFirebaseConfig(parsed);
-      initBackend(false);
-      closeModal();
-      showToast('Firebase подключён! Можно создавать онлайн-комнату.', 'success');
-      render();
-    } catch (err) {
-      showToast(err.message, 'error');
+  document.getElementById('btn-leave-room')?.addEventListener('click', () => {
+    if (!(isHost() && ui.backend?.mode === 'p2p')) {
+      clearSessionRoom();
     }
-  });
-
-  document.getElementById('btn-clear-firebase')?.addEventListener('click', () => {
-    clearLocalFirebaseConfig();
-    initBackend(true);
-    closeModal();
-    showToast('Переключено обратно в демо-режим');
+    teardownBackend();
     render();
   });
 
   document.getElementById('btn-reroll-dare')?.addEventListener('click', () => {
-    const targetUid = ui.activeModal.targetUid;
-    mutateRoom((r) => rerollPenaltyDare(r, targetUid, myUid()));
+    dispatchCmd('reroll_dare', { targetUid: ui.activeModal.targetUid });
   });
 
   document.querySelectorAll('[data-pen-choice]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const choice = btn.getAttribute('data-pen-choice');
       const targetUid = ui.activeModal.targetUid;
-      await mutateRoom((r) => resolvePenalty(r, targetUid, myUid(), choice));
+      await dispatchCmd('resolve_penalty', { targetUid, choice });
       ui.activeModal = null;
       renderModal();
     });
@@ -1680,6 +1757,7 @@ function boot() {
   const params = new URLSearchParams(window.location.search);
   const urlRoom = params.get('room');
   if (urlRoom) {
+    ui.preferredMode = 'p2p';
     ui.homeTab = 'join';
     ui.joinCode = urlRoom.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
   }
@@ -1690,7 +1768,6 @@ function boot() {
     }
   });
 
-  initBackend(false);
   render();
 }
 
