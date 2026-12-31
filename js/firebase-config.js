@@ -1,6 +1,6 @@
-// Вставьте сюда настройки вашего проекта из Firebase Console:
-// Project settings -> Your apps -> Web app -> firebaseConfig
-// (Обязательно включите Anonymous Authentication и Realtime Database.)
+import { makeError } from './i18n.js';
+
+// Paste your Firebase Console config here if you want Firebase RTDB instead of default P2P WSS relay.
 export const DEFAULT_FIREBASE_CONFIG = {
   apiKey: '',
   authDomain: '',
@@ -14,14 +14,16 @@ export const DEFAULT_FIREBASE_CONFIG = {
 const STORAGE_KEY = 'poker_babi_firebase_config_v1';
 
 export function hasValidConfig(cfg) {
-  return Boolean(
-    cfg &&
-      typeof cfg === 'object' &&
-      typeof cfg.apiKey === 'string' &&
-      cfg.apiKey.trim().length > 10 &&
-      typeof cfg.databaseURL === 'string' &&
-      cfg.databaseURL.trim().startsWith('https://')
-  );
+  if (!cfg || typeof cfg !== 'object') return false;
+  const apiKey = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
+  const dbUrl = typeof cfg.databaseURL === 'string' ? cfg.databaseURL.trim() : '';
+  if (apiKey.length <= 10 || !dbUrl.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(dbUrl);
+    return Boolean(parsed.hostname && parsed.hostname.includes('.'));
+  } catch {
+    return false;
+  }
 }
 
 export function getActiveFirebaseConfig() {
@@ -40,24 +42,55 @@ export function getActiveFirebaseConfig() {
 
 export function saveLocalFirebaseConfig(configObj) {
   if (!hasValidConfig(configObj)) {
-    throw new Error('Нужны как минимум корректные apiKey и databaseURL (https://...)');
+    throw makeError('FB_CONFIG_INVALID', 'Нужны корректные apiKey и databaseURL (https://...)');
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(configObj));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(configObj));
+  } catch {
+    // ignore storage restrictions
+  }
 }
 
 export function clearLocalFirebaseConfig() {
-  localStorage.removeItem(STORAGE_KEY);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function extractConfigObjectBlock(text) {
+  // Find the balanced {...} block that contains "apiKey" so `import { initializeApp } from ...` won't break parsing!
+  const apiIdx = text.search(/["']?apiKey["']?\s*:/);
+  if (apiIdx !== -1) {
+    const openIdx = text.lastIndexOf('{', apiIdx);
+    if (openIdx !== -1) {
+      let depth = 0;
+      for (let i = openIdx; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            return text.slice(openIdx, i + 1);
+          }
+        }
+      }
+    }
+  }
+  const fallback = text.match(/\{[\s\S]*\}/);
+  return fallback ? fallback[0] : null;
 }
 
 /**
  * Parse either pure JSON or a JS snippet copied straight from Firebase Console:
+ *   import { initializeApp } from "firebase/app";
  *   const firebaseConfig = { apiKey: "...", databaseURL: "..." };
  */
 export function parseFirebaseConfigInput(rawText) {
   const text = String(rawText || '').trim();
-  if (!text) throw new Error('Вставьте объект firebaseConfig из Firebase Console');
+  if (!text) throw makeError('FB_CONFIG_EMPTY', 'Вставьте объект firebaseConfig из Firebase Console');
 
-  // Try direct JSON first
   try {
     const direct = JSON.parse(text);
     if (hasValidConfig(direct)) return direct;
@@ -65,31 +98,27 @@ export function parseFirebaseConfigInput(rawText) {
     // Fall through to JS-object parser
   }
 
-  // Extract the first {...} block
-  const match = text.match(/\{[\s\S]*\}/);
-  if (!match) {
-    throw new Error('Не найден объект {...} с настройками Firebase');
+  const block = extractConfigObjectBlock(text);
+  if (!block) {
+    throw makeError('FB_CONFIG_NO_OBJ', 'Не найден объект {...} с настройками Firebase');
   }
 
-  let body = match[0]
-    // Remove single-line JS comments
-    .replace(/^\s*\/\/.*$/gm, '')
-    // Quote unquoted keys: apiKey: -> "apiKey":
+  const body = block
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
     .replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":')
-    // Convert single-quoted values to double-quoted
     .replace(/'([^']*)'/g, '"$1"')
-    // Remove trailing commas
     .replace(/,\s*([}\]])/g, '$1');
 
   let parsed;
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new Error('Не удалось разобрать конфиг. Скопируйте блок { apiKey: ..., databaseURL: ... } целиком.');
+    throw makeError('FB_CONFIG_PARSE', 'Не удалось разобрать конфиг Firebase');
   }
 
   if (!hasValidConfig(parsed)) {
-    throw new Error('В конфиге не хватает apiKey или databaseURL (проверьте, что Realtime Database уже создана).');
+    throw makeError('FB_CONFIG_FIELDS', 'В конфиге не хватает apiKey или databaseURL');
   }
   return parsed;
 }

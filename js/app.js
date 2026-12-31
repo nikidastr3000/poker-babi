@@ -1,160 +1,222 @@
 import {
   ALCOHOL_PORTION_LIMIT,
   BIG_BLIND,
-  SHOWDOWN_LOSS_SIP_THRESHOLD,
   SMALL_BLIND,
   STARTING_CHIPS,
   STREETS,
-  STREET_LABELS,
   getAvailableActions
 } from './engine.js';
-import { getActiveFirebaseConfig } from './firebase-config.js';
+import { createBackend, hasSavedLocalRoom } from './storage.js';
 import { getSavedHostRoom } from './p2p.js';
-import { createBackend } from './storage.js';
 import { renderQrSvg } from './qr.js';
+import { getDareByIndex } from './dares.js';
+import {
+  SUPPORTED_LANGS,
+  formatError,
+  formatLogEntry,
+  formatPotLabel,
+  getLang,
+  getSampleNames,
+  setLang,
+  syncDocumentMeta,
+  t,
+  tp
+} from './i18n.js';
 
 const SESSION_KEY = 'poker_babi_session_v2';
 const SOUND_KEY = 'poker_babi_sound_v1';
-const LOCAL_SAMPLE_NAMES = ['Аня', 'Боря', 'Вика', 'Дима', 'Лена', 'Макс', 'Оля', 'Петя'];
+const THEME_KEY = 'poker_babi_theme_v1';
+const SUPPORTED_THEMES = ['kawaii', 'kawaii-night', 'cardroom'];
 
-// In-memory storage fallback for Safari Private Mode & restricted in-app WebViews
-const memStore = new Map();
+const THEME_META = {
+  kawaii: {
+    color: '#fff5f8',
+    chipBg: '#ff5c8a',
+    chipRing: '#ffffff',
+    chipInner: '#fff5f8',
+    chipInk: '#3b1d2e',
+    qrBg: '#fffafc',
+    qrFg: '#3b1d2e'
+  },
+  'kawaii-night': {
+    color: '#19101c',
+    chipBg: '#ff74a4',
+    chipRing: '#fdf2f7',
+    chipInner: '#241729',
+    chipInk: '#fdf2f7',
+    qrBg: '#fdf2f7',
+    qrFg: '#241729'
+  },
+  cardroom: {
+    color: '#0b1612',
+    chipBg: '#d8a34a',
+    chipRing: '#f3eee2',
+    chipInner: '#0b1612',
+    chipInk: '#f3eee2',
+    qrBg: '#f5f1e6',
+    qrFg: '#0c261d'
+  }
+};
 
-function safeGet(key) {
+// Safe storage helpers (Safari Private Mode & restricted WebViews)
+const memoryPrefs = new Map();
+
+function safeGetPref(key) {
   try {
     return localStorage.getItem(key);
   } catch {
-    return memStore.has(key) ? memStore.get(key) : null;
+    return memoryPrefs.has(key) ? memoryPrefs.get(key) : null;
   }
 }
 
-function safeSet(key, val) {
+function safeSetPref(key, val) {
+  memoryPrefs.set(key, String(val));
   try {
     localStorage.setItem(key, String(val));
   } catch {
-    memStore.set(key, String(val));
+    // ignore
   }
 }
 
-const ui = {
-  backend: null,
-  preferredMode: 'p2p', // 'p2p' | 'local' | 'firebase'
-  roomCode: null,
-  room: null,
-  connStatus: { state: 'idle', label: '', peersOnline: 0, wakeLocked: false, brokersOnline: 0 },
-  busy: false,
-
-  // Home form state
-  homeTab: 'join', // 'join' | 'create'
-  playerName: '',
-  joinCode: '',
-  homeError: null,
-  canReclaimName: false,
-  localAddName: '',
-  manualAddName: '',
-
-  // Table UI transient state
-  raiseOpen: false,
-  raiseValue: BIG_BLIND,
-  allInArmed: false,
-  allInArmTimer: null,
-  hostProxyOpen: false,
-  showdownSelection: {}, // { [potId]: Set<uid> }
-  activeModal: null, // null | 'qr' | 'log' | 'settings' | { type: 'penalty', targetUid }
-  renderedModalKey: null,
-  dismissedPenaltyKey: null,
-  localAutoFollow: true,
-  soundEnabled: safeGet(SOUND_KEY) !== '0',
-  lastNotifiedTurnKey: null,
-  lastAnnouncedStreetKey: null
-};
-
-const appEl = document.getElementById('app');
-const modalRootEl = document.getElementById('modal-root');
-const toastContainerEl = document.getElementById('toast-container');
-
-// ==================== ICONS ====================
-
-const ICONS = {
-  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4M20 17v3"/>',
-  undo: '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
-  log: '<path d="M4 6h16M4 12h16M4 18h10"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
-  close: '<path d="M18 6 6 18M6 6l12 12"/>',
-  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  chevronUp: '<path d="m18 15-6-6-6 6"/>',
-  chevronDown: '<path d="m6 9 6 6 6-6"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  minus: '<path d="M5 12h14"/>',
-  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
-  water: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>',
-  glass: '<path d="M8 3h8l-1 14a3 3 0 0 1-3 2.75A3 3 0 0 1 9 17L8 3z"/><path d="M6 21h12M8.4 9h7.2"/>',
-  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
-  volumeOff: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>'
-};
-
-function icon(name, extraClass = '') {
-  const path = ICONS[name] || '';
-  const cls = extraClass ? `icon ${extraClass}` : 'icon';
-  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+function safeRemovePref(key) {
+  memoryPrefs.delete(key);
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
 }
 
+function loadTheme() {
+  const saved = safeGetPref(THEME_KEY);
+  return SUPPORTED_THEMES.includes(saved) ? saved : 'kawaii';
+}
+
+function applyTheme(theme) {
+  const next = SUPPORTED_THEMES.includes(theme) ? theme : 'kawaii';
+  ui.theme = next;
+  safeSetPref(THEME_KEY, next);
+  document.documentElement.setAttribute('data-theme', next);
+  const meta = THEME_META[next];
+  const themeColorEl = document.querySelector('meta[name="theme-color"]');
+  if (themeColorEl) themeColorEl.setAttribute('content', meta.color);
+  const fav = document.getElementById('app-favicon');
+  if (fav) {
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='32' r='30' fill='${meta.chipBg}'/><circle cx='32' cy='32' r='25.5' fill='none' stroke='${meta.chipRing}' stroke-width='4' stroke-dasharray='7 6.5' stroke-dashoffset='2'/><circle cx='32' cy='32' r='20' fill='${meta.chipInner}'/><text x='32' y='39' text-anchor='middle' font-family='monospace' font-size='19' font-weight='800' fill='${meta.chipInk}'>20</text></svg>`;
+    fav.setAttribute('href', `data:image/svg+xml,${encodeURIComponent(svg)}`);
+  }
+}
+
+// Inline SVG icons (stroke-only, inherits currentColor, zero emojis)
+const ICONS = {
+  undo: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>`,
+  soundOn: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>`,
+  soundOff: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`,
+  log: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
+  settings: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  qr: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3M14 20h6"/></svg>`,
+  copy: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  edit: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
+  close: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  up: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`,
+  down: `<svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  cards: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="12" height="16" rx="2"/><path d="M9 3h10a2 2 0 0 1 2 2v12"/></svg>`,
+  wifi: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>`,
+  phone: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>`,
+  refresh: `<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`
+};
+
 function renderBrandChipSvg() {
-  return `<svg class="brand-chip" viewBox="0 0 48 48" aria-hidden="true">
-    <circle cx="24" cy="24" r="22" fill="#d8a34a"/>
-    <circle cx="24" cy="24" r="19" fill="none" stroke="#f3eee2" stroke-width="3" stroke-dasharray="5.2 4.74" stroke-dashoffset="1.2"/>
-    <circle cx="24" cy="24" r="15" fill="#0b1612"/>
-    <circle cx="24" cy="24" r="12.5" fill="none" stroke="#d8a34a" stroke-width="1" opacity="0.55"/>
-    <text x="24" y="29" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#f3eee2">20</text>
+  const meta = THEME_META[ui.theme] || THEME_META.kawaii;
+  const sparkle = ui.theme === 'cardroom'
+    ? ''
+    : `<circle cx="52" cy="12" r="2.6" fill="${meta.chipBg}" opacity="0.85"/><circle cx="11" cy="52" r="2" fill="${meta.chipBg}" opacity="0.7"/>`;
+  return `<svg class="brand-chip" viewBox="0 0 64 64" aria-hidden="true">
+    <circle cx="32" cy="32" r="29" fill="${meta.chipBg}"/>
+    <circle cx="32" cy="32" r="24.5" fill="none" stroke="${meta.chipRing}" stroke-width="4" stroke-dasharray="7 6.5" stroke-dashoffset="2"/>
+    <circle cx="32" cy="32" r="19" fill="${meta.chipInner}"/>
+    <text x="32" y="38.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="17" font-weight="800" fill="${meta.chipInk}">20</text>
+    ${sparkle}
   </svg>`;
 }
 
-// ==================== AUDIO CUES (iOS Safari friendly) ====================
+const appEl = document.getElementById('app');
+const modalRoot = document.getElementById('modal-root');
+const toastContainer = document.getElementById('toast-container');
 
-let audioCtx = null;
-
-function unlockAudio() {
-  try {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    if (!audioCtx) audioCtx = new Ctx();
-    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-  } catch {
-    // ignore unsupported browsers
-  }
+function getUrlRoomCode() {
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get('room') || '';
+  return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4);
 }
 
-function playTone(freq, durationSec, delaySec = 0, volume = 0.08) {
-  if (!ui.soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
-  try {
-    const now = audioCtx.currentTime + delaySec;
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(freq, now);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.012);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
-    osc.connect(gain);
-    gain.connect(audioCtx.destination);
-    osc.start(now);
-    osc.stop(now + durationSec + 0.02);
-  } catch {
-    // ignore audio errors
-  }
-}
+const initialUrlCode = getUrlRoomCode();
 
-function playTurnCue() {
-  playTone(580, 0.09, 0, 0.085);
-  playTone(760, 0.12, 0.1, 0.075);
-}
+const ui = {
+  theme: loadTheme(),
+  backend: null,
+  backendMode: 'p2p',
+  room: null,
+  roomCode: null,
+  playerName: '',
+  joinCode: initialUrlCode,
+  homeTab: initialUrlCode ? 'join' : 'create',
+  homeMode: 'p2p',
+  homeError: null,
+  canReclaimName: false,
+  rulesOpen: false,
 
-function playStreetCue() {
-  playTone(440, 0.08, 0, 0.06);
-}
+  connecting: false,
+  connectingCode: '',
+  connectingAction: 'join', // 'create' | 'join' | 'resume'
+  connectAttemptId: 0,
 
-// ==================== HELPERS ====================
+  busy: false,
+  reconnectingNow: false,
+  connStatus: { state: 'idle', statusKey: 'conn.opening', statusParams: {}, label: '', peersOnline: 0, brokersOnline: 0, brokersTotal: 2 },
+
+  // Local mode
+  localAddName: '',
+  localAutoFollow: true,
+
+  // Lobby
+  manualAddName: '',
+  manualAddOpen: false,
+
+  // Betting & transient guards
+  raiseOpen: false,
+  raiseValue: 0,
+  allInArmed: false,
+  callAllInArmed: false,
+  foldArmed: false,
+  armTimer: null,
+  hostProxyOpen: false,
+  dockGuardUntil: 0,
+
+  // Showdown
+  potWinners: {},
+
+  // Modals
+  activeModal: null, // { type: 'qr'|'log'|'settings'|'penalty'|'rename'|'confirm', ... }
+  renderedModalKey: null,
+  renameDraft: '',
+  renameError: null,
+  dismissedPenaltyKeys: new Set(),
+
+  // Tracking previous state transitions
+  prevPhase: null,
+  prevHand: null,
+  prevStreet: null,
+  prevTurn: null,
+  lastNotifiedTurnKey: null,
+  lastViewKey: null,
+
+  soundEnabled: safeGetPref(SOUND_KEY) !== '0'
+};
+
+// Apply initial theme & language metadata
+applyTheme(ui.theme);
+syncDocumentMeta(getLang());
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -165,30 +227,100 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function showToast(message, type = 'info') {
-  const el = document.createElement('div');
-  el.className = `toast ${type === 'error' ? 'toast-error' : type === 'success' ? 'toast-success' : ''}`;
-  el.textContent = message;
-  const duration = type === 'error' ? 6000 : 3400;
-  const timer = setTimeout(() => el.remove(), duration);
-  el.addEventListener('click', () => {
-    clearTimeout(timer);
-    el.remove();
-  });
-  toastContainerEl.appendChild(el);
+// ==================== AUDIO (iOS Safari Safe) ====================
+
+let audioCtx = null;
+
+function ensureAudioContext() {
+  if (!audioCtx) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    } catch {
+      audioCtx = null;
+    }
+  }
+  return audioCtx;
 }
 
-function vibrate(pattern = 25) {
+async function unlockAudio() {
+  const ctx = ensureAudioContext();
+  if (!ctx) return null;
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+    try {
+      await ctx.resume();
+    } catch {
+      // ignore
+    }
+  }
+  return ctx;
+}
+
+window.addEventListener('touchend', () => { if (ui.soundEnabled) unlockAudio(); }, { passive: true });
+window.addEventListener('click', () => { if (ui.soundEnabled) unlockAudio(); }, { passive: true });
+
+function playTone(freq, duration = 0.09, delay = 0, gainVal = 0.055, type = 'triangle') {
+  if (!ui.soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
   try {
-    if (navigator.vibrate) navigator.vibrate(pattern);
+    const start = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(gainVal, start + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(start);
+    osc.stop(start + duration + 0.02);
   } catch {
-    // ignore unsupported browsers
+    // ignore
   }
 }
 
+function playTurnCue() {
+  playTone(587.33, 0.08, 0, 0.05);
+  playTone(880, 0.12, 0.11, 0.055);
+  if (navigator.vibrate) {
+    try { navigator.vibrate([35, 30, 35]); } catch { /* ignore */ }
+  }
+}
+
+function playDealCue() {
+  playTone(523.25, 0.07, 0, 0.045, 'sine');
+  playTone(659.25, 0.08, 0.07, 0.045, 'sine');
+  playTone(783.99, 0.11, 0.14, 0.05, 'sine');
+}
+
+function playShowdownCue() {
+  playTone(440, 0.09, 0, 0.05, 'triangle');
+  playTone(554.37, 0.09, 0.08, 0.05, 'triangle');
+  playTone(659.25, 0.16, 0.16, 0.06, 'triangle');
+}
+
+// ==================== TOASTS (max 2 stacked) ====================
+
+function showToast(message, kind = 'info', duration = 3000) {
+  if (!toastContainer || !message) return;
+  while (toastContainer.children.length >= 2) {
+    toastContainer.removeChild(toastContainer.firstChild);
+  }
+  const el = document.createElement('div');
+  el.className = `toast ${kind === 'error' ? 'toast-error' : kind === 'success' ? 'toast-success' : ''}`;
+  el.textContent = message;
+  el.addEventListener('click', () => el.remove());
+  toastContainer.appendChild(el);
+  setTimeout(() => {
+    if (el.parentNode) el.remove();
+  }, duration);
+}
+
+// ==================== SESSION & HELPERS ====================
+
 function loadSession() {
   try {
-    const raw = safeGet(SESSION_KEY);
+    const raw = safeGetPref(SESSION_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -196,24 +328,26 @@ function loadSession() {
 }
 
 function saveSession(data) {
-  try {
-    safeSet(SESSION_KEY, JSON.stringify(data));
-  } catch {
-    // ignore
+  safeSetPref(SESSION_KEY, JSON.stringify(data));
+}
+
+function clearSession() {
+  safeRemovePref(SESSION_KEY);
+}
+
+function canResumeSavedSession() {
+  const s = loadSession();
+  if (!s || !s.roomCode) return null;
+  // Hide resume bar if user explicitly opened a DIFFERENT ?room= invite link
+  const urlCode = getUrlRoomCode();
+  if (urlCode && urlCode !== s.roomCode) return null;
+  if (s.mode === 'local') {
+    return hasSavedLocalRoom(s.roomCode) ? s : null;
   }
-}
-
-function clearSessionRoom() {
-  const s = loadSession() || {};
-  saveSession({ playerName: s.playerName || ui.playerName || '' });
-}
-
-function getInviteUrl(code) {
-  const url = new URL(window.location.href);
-  url.search = '';
-  url.hash = '';
-  url.searchParams.set('room', code);
-  return url.toString();
+  if (s.role === 'host' && !getSavedHostRoom(s.roomCode)) {
+    return null;
+  }
+  return s;
 }
 
 function myUid() {
@@ -221,238 +355,228 @@ function myUid() {
 }
 
 function isHost() {
-  return Boolean(ui.room && myUid() && ui.room.hostUid === myUid());
+  if (ui.backendMode === 'local') return Boolean(ui.room);
+  const uid = myUid();
+  return Boolean(ui.room && uid && ui.room.hostUid === uid);
 }
 
-function isLocalMode() {
-  return ui.backend?.mode === 'local';
+function getConnLabel() {
+  const st = ui.connStatus || {};
+  if (st.statusKey) {
+    return t(st.statusKey, st.statusParams || {});
+  }
+  return st.label || '';
 }
 
-function getMe() {
-  if (!ui.room || !myUid()) return null;
-  return ui.room.state.players.find((p) => p.uid === myUid()) || null;
+function getPenaltyKey(pen) {
+  return `${pen.uid}:${pen.type}:${pen.safeMode ? 'safe' : 'norm'}`;
 }
 
-function clearAllInArm() {
-  if (ui.allInArmTimer) {
-    clearTimeout(ui.allInArmTimer);
-    ui.allInArmTimer = null;
+function clearArmTimers() {
+  if (ui.armTimer) {
+    clearTimeout(ui.armTimer);
+    ui.armTimer = null;
   }
   ui.allInArmed = false;
+  ui.callAllInArmed = false;
+  ui.foldArmed = false;
 }
 
-/**
- * Smart raise presets tailored to home-game stacks (e.g., 20-chip preflop -> Мин · 4, 6, 10, Ва-банк · 20).
- */
-function buildRaisePresets(opts, actor, potTotal) {
-  const min = opts.minRaiseTo;
-  const max = opts.maxRaiseTo;
-  if (min >= max) {
-    return [{ label: 'Ва-банк', value: max }];
-  }
-
-  const baseBet = actor?.roundBet || 0;
-  const stepSmall = Math.min(max, Math.max(min + BIG_BLIND, baseBet + Math.ceil(potTotal / 2)));
-  const potBet = baseBet + potTotal;
-  const midStack = Math.round((min + max) / 2);
-  const stepMed = Math.min(max, potBet > stepSmall && potBet < max ? potBet : midStack);
-
-  const candidates = [
-    { label: 'Мин', value: min },
-    { label: `${stepSmall}`, value: stepSmall },
-    { label: `${stepMed}`, value: stepMed },
-    { label: 'Ва-банк', value: max }
-  ];
-
-  const byValue = new Map();
-  for (const item of candidates) {
-    if (!byValue.has(item.value)) {
-      byValue.set(item.value, item);
-    } else if (item.label === 'Ва-банк') {
-      byValue.get(item.value).label = 'Ва-банк';
-    }
-  }
-
-  return Array.from(byValue.values()).sort((a, b) => a.value - b.value);
+function armButton(field) {
+  clearArmTimers();
+  ui[field] = true;
+  render();
+  ui.armTimer = setTimeout(() => {
+    ui[field] = false;
+    ui.armTimer = null;
+    render();
+  }, 3500);
 }
 
-// ==================== SURGICAL DOM CONNECTION UPDATES ====================
-
-function getDotClass(st) {
-  if (st?.state === 'connected') return 'dot-ok';
-  if (st?.state === 'reconnecting' || st?.state === 'connecting') return 'dot-warn';
-  return 'dot-off';
-}
-
-function getP2pStatusHtml() {
-  if (!ui.room) return '';
-  if (isHost()) {
-    const friends = ui.connStatus.peersOnline || 0;
-    const wake = ui.connStatus.wakeLocked ? ' Экран не гаснет автоматически.' : '';
-    const connState = ui.connStatus.state === 'reconnecting' ? ' Идёт переподключение к серверу…' : '';
-    return `Ваш телефон держит комнату <strong>${escapeHtml(ui.room.code)}</strong> (друзей онлайн: ${friends}).${wake}${connState}`;
-  }
-  return `Подключение к ведущему: <strong>${escapeHtml(ui.connStatus.label || 'онлайн')}</strong>.`;
-}
-
-/**
- * Update topbar dot/badges and Settings status text WITHOUT nuking DOM, scroll, inputs, or modals.
- */
 function updateConnectionUiInPlace() {
-  if (!ui.room) return;
-  const st = ui.connStatus || {};
-  const dot = document.querySelector('#btn-room-pill .conn-dot');
+  const dot = appEl.querySelector('.conn-dot');
+  const reconnBtn = appEl.querySelector('.reconn-badge');
+  const statusEl = modalRoot.querySelector('[data-conn-label]');
+  const brokersEl = modalRoot.querySelector('[data-brokers-label]');
+  const isOnline = ui.connStatus.state === 'connected';
+  const label = getConnLabel();
+
   if (dot) {
-    dot.className = `conn-dot ${getDotClass(st)}`;
+    dot.classList.toggle('reconnecting', !isOnline && ui.connStatus.state === 'reconnecting');
+    dot.classList.toggle('connecting', ui.connStatus.state === 'connecting');
   }
-
-  const slot = document.getElementById('topbar-conn-slot');
-  if (slot) {
-    if (st.state === 'reconnecting') {
-      slot.innerHTML = `<button id="btn-reconn-badge" type="button" class="reconn-badge" title="Нажмите, чтобы переподключиться">Связь…</button>`;
-      document.getElementById('btn-reconn-badge')?.addEventListener('click', handleReconnectNow);
-    } else if (ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0) {
-      slot.innerHTML = `<span class="peers-badge tabular">+${st.peersOnline}</span>`;
-    } else {
-      slot.innerHTML = '';
-    }
+  if (reconnBtn) {
+    reconnBtn.classList.toggle('hidden', ui.backendMode !== 'p2p' || isOnline);
+    reconnBtn.textContent = label || t('conn.reconnecting');
   }
-
-  const statusBox = document.getElementById('p2p-status-box');
-  if (statusBox) {
-    statusBox.innerHTML = getP2pStatusHtml();
+  if (statusEl) statusEl.textContent = label;
+  if (brokersEl && ui.backendMode === 'p2p') {
+    brokersEl.textContent = t('modal.brokers_label', {
+      online: ui.connStatus.brokersOnline || 0,
+      total: ui.connStatus.brokersTotal || 2
+    });
   }
 }
-
-// ==================== BACKEND LIFECYCLE ====================
 
 function teardownBackend() {
-  clearAllInArm();
   if (ui.backend) {
-    ui.backend.destroy();
+    try {
+      ui.backend.destroy();
+    } catch {
+      // ignore
+    }
     ui.backend = null;
   }
-  ui.roomCode = null;
+  clearArmTimers();
   ui.room = null;
-  ui.connStatus = { state: 'idle', label: '', peersOnline: 0, wakeLocked: false, brokersOnline: 0 };
+  ui.roomCode = null;
+  ui.connecting = false;
+  ui.connectingCode = '';
   ui.raiseOpen = false;
+  ui.raiseValue = 0;
   ui.hostProxyOpen = false;
-  ui.showdownSelection = {};
+  ui.potWinners = {};
   ui.activeModal = null;
   ui.renderedModalKey = null;
-  ui.dismissedPenaltyKey = null;
-  ui.lastAnnouncedStreetKey = null;
+  ui.renameDraft = '';
+  ui.renameError = null;
+  ui.dismissedPenaltyKeys = new Set();
+  ui.localAddName = '';
+  ui.manualAddName = '';
+  ui.manualAddOpen = false;
+  ui.localAutoFollow = true;
+  ui.prevPhase = null;
+  ui.prevHand = null;
+  ui.prevStreet = null;
+  ui.prevTurn = null;
+  ui.lastNotifiedTurnKey = null;
+  ui.connStatus = { state: 'idle', statusKey: 'conn.opening', statusParams: {}, label: '', peersOnline: 0, brokersOnline: 0, brokersTotal: 2 };
+  render();
+}
+
+function syncShowdownSelection(state) {
+  if (!state || state.phase !== 'showdown' || !Array.isArray(state.pots)) {
+    ui.potWinners = {};
+    return;
+  }
+  const next = {};
+  for (const pot of state.pots) {
+    const prev = Array.isArray(ui.potWinners[pot.id]) ? ui.potWinners[pot.id] : [];
+    const valid = prev.filter((id) => pot.eligibleUids.includes(id));
+    next[pot.id] = valid;
+  }
+  ui.potWinners = next;
 }
 
 function createAndWireBackend(mode) {
-  teardownBackend();
+  if (ui.backend) {
+    try { ui.backend.destroy(); } catch { /* ignore */ }
+  }
+  ui.backendMode = mode;
   const backend = createBackend(mode);
   ui.backend = backend;
-  ui.connStatus = backend.getStatus();
 
-  backend.onStatus((status) => {
-    ui.connStatus = status;
-    // Update connection indicators surgically instead of full DOM wipe!
+  backend.onStatus((st) => {
+    ui.connStatus = st;
     if (ui.room) {
       updateConnectionUiInPlace();
+    } else if (ui.connecting) {
+      render();
     }
   });
 
   backend.onClosed((reason) => {
-    showToast(reason || 'Комната закрыта', 'info');
-    clearSessionRoom();
+    clearSession();
     teardownBackend();
-    render();
+    showToast(reason ? formatError(reason) : t('err.HOST_CLOSED_ROOM'), 'error', 4500);
   });
 
   backend.onState((room) => {
-    if (!room) {
-      clearSessionRoom();
-      teardownBackend();
-      render();
-      return;
-    }
-
-    const prevPhase = ui.room?.state?.phase;
-    const prevHand = ui.room?.state?.handNumber;
-    const prevTurn = ui.room?.state?.turnUid;
-    const prevStreet = ui.room?.state?.street;
+    if (!room) return;
     ui.room = room;
     ui.roomCode = room.code;
+    ui.connecting = false;
+    ui.connectingCode = '';
 
-    // Single-phone mode: automatically follow active turn, and hand Showdown to host
-    if (backend.mode === 'local' && ui.localAutoFollow) {
-      if (
-        room.state.phase === 'betting' &&
-        room.state.turnUid &&
-        room.state.turnUid !== backend.getUid()
-      ) {
-        backend.setActiveUid(room.state.turnUid);
-      } else if (
-        room.state.phase === 'showdown' &&
-        room.hostUid &&
-        room.hostUid !== backend.getUid()
-      ) {
+    const state = room.state;
+
+    // Auto-follow active player in Local mode (and host on deal/showdown/hand_over)
+    if (ui.backendMode === 'local' && ui.localAutoFollow) {
+      if (state.phase === 'betting' && state.turnUid) {
+        backend.setActiveUid(state.turnUid);
+      } else if (state.phase === 'deal' || state.phase === 'showdown' || state.phase === 'hand_over') {
         backend.setActiveUid(room.hostUid);
       }
     }
 
-    // Reset transient drawers & arming when phase/hand/turn changes
-    if (prevPhase !== room.state.phase || prevHand !== room.state.handNumber) {
+    const phaseChanged = ui.prevPhase !== state.phase;
+    const handChanged = ui.prevHand !== state.handNumber;
+    const streetChanged = ui.prevStreet !== state.street;
+    const turnChanged = ui.prevTurn !== state.turnUid;
+
+    if (phaseChanged || handChanged || streetChanged || turnChanged) {
       ui.raiseOpen = false;
-      ui.hostProxyOpen = false;
-      ui.showdownSelection = {};
-      clearAllInArm();
-    } else if (prevTurn !== room.state.turnUid) {
-      ui.raiseOpen = false;
-      ui.hostProxyOpen = false;
-      clearAllInArm();
+      ui.raiseValue = 0;
+      clearArmTimers();
+      ui.hostProxyOpen = Boolean(
+        isHost() &&
+        ui.backendMode !== 'local' &&
+        state.phase === 'betting' &&
+        state.turnUid &&
+        String(state.turnUid).startsWith('manual_')
+      );
     }
 
-    // Announce physical community-card streets when advancing inside a hand
-    if (room.state.phase === 'betting' && prevHand === room.state.handNumber && prevStreet !== room.state.street) {
-      const sKey = `${room.state.handNumber}_${room.state.street}`;
-      if (ui.lastAnnouncedStreetKey !== sKey) {
-        ui.lastAnnouncedStreetKey = sKey;
-        const prompts = {
-          flop: 'Флоп — выложите 3 общие карты',
-          turn: 'Тёрн — откройте 4-ю карту',
-          river: 'Ривер — откройте 5-ю карту'
-        };
-        if (prompts[room.state.street]) {
-          playStreetCue();
-          showToast(prompts[room.state.street], 'info');
-        }
-      }
-    } else if (prevHand !== room.state.handNumber) {
-      ui.lastAnnouncedStreetKey = `${room.state.handNumber}_${room.state.street}`;
+    if (phaseChanged || handChanged || streetChanged) {
+      // Prevent accidental double-tap firing the next button at the same coordinates
+      ui.dockGuardUntil = Date.now() + 350;
     }
 
-    // Haptic + audible cue when it becomes your turn (works on iOS Safari!)
-    if (room.state.phase === 'betting' && room.state.turnUid === myUid()) {
-      const turnKey = `${room.state.handNumber}_${room.state.street}_${room.state.currentBet}_${room.updatedAt}`;
+    // Audio cues for physical card opening & turns (visual prompt stays persistently inside .table-stage)
+    if (ui.prevHand !== null && handChanged && state.handNumber > 0) {
+      playDealCue();
+    } else if (ui.prevPhase !== null && phaseChanged && state.phase === 'deal') {
+      playDealCue();
+    } else if (ui.prevPhase !== null && phaseChanged && state.phase === 'showdown') {
+      playShowdownCue();
+    }
+
+    if (state.phase === 'betting' && state.turnUid === myUid() && ui.backendMode !== 'local') {
+      const turnKey = `${state.handNumber}:${state.street}:${state.phase}:${state.turnUid}`;
       if (ui.lastNotifiedTurnKey !== turnKey) {
         ui.lastNotifiedTurnKey = turnKey;
-        vibrate(30);
         playTurnCue();
+        if (ui.prevTurn !== null) {
+          showToast(t('toast.your_turn'), 'success', 2000);
+        }
       }
     }
 
-    // Auto-open penalty modal for current user if a new penalty appears
-    const myPen = room.state.pendingPenalties?.[myUid()];
-    if (myPen) {
-      const penKey = `${myUid()}_${room.state.handNumber}_${myPen.type}`;
-      if (ui.dismissedPenaltyKey !== penKey && !ui.activeModal) {
-        ui.activeModal = { type: 'penalty', targetUid: myUid() };
-      }
-    } else if (
-      ui.activeModal &&
-      typeof ui.activeModal === 'object' &&
-      ui.activeModal.type === 'penalty' &&
-      !room.state.pendingPenalties?.[ui.activeModal.targetUid]
-    ) {
-      ui.activeModal = null;
+    if (state.phase === 'showdown') {
+      syncShowdownSelection(state);
+    } else {
+      ui.potWinners = {};
     }
+
+    // Auto-open penalty modal for current player (non-colliding Set)
+    const uid = myUid();
+    const myPen = uid && state.pendingPenalties ? state.pendingPenalties[uid] : null;
+    if (myPen && !ui.activeModal) {
+      const pKey = getPenaltyKey(myPen);
+      if (!ui.dismissedPenaltyKeys.has(pKey)) {
+        ui.activeModal = { type: 'penalty', targetUid: uid };
+      }
+    } else if (ui.activeModal?.type === 'penalty') {
+      const targetPen = state.pendingPenalties?.[ui.activeModal.targetUid];
+      if (!targetPen) {
+        ui.activeModal = null;
+      }
+    }
+
+    ui.prevPhase = state.phase;
+    ui.prevHand = state.handNumber;
+    ui.prevStreet = state.street;
+    ui.prevTurn = state.turnUid;
 
     render();
   });
@@ -460,1695 +584,2051 @@ function createAndWireBackend(mode) {
   return backend;
 }
 
-async function runLocked(fn) {
-  if (ui.busy) return;
+// ==================== LOCKED ASYNC ACTIONS ====================
+
+async function runLocked(fn, { onError } = {}) {
+  if (ui.busy) return false;
   ui.busy = true;
   render();
   try {
     await fn();
+    return true;
   } catch (err) {
-    console.error(err);
-    const msg = err?.message || 'Что-то пошло не так';
-    if (!ui.room) {
-      ui.homeError = msg;
-      ui.canReclaimName = err?.code === 'NAME_IN_USE';
+    if (onError) {
+      onError(err);
+    } else {
+      showToast(formatError(err), 'error', 4200);
     }
-    showToast(msg, 'error');
+    return false;
   } finally {
     ui.busy = false;
     render();
   }
 }
 
-// ==================== ROOM ACTIONS ====================
-
-function resolveLaunchMode() {
-  if (ui.preferredMode === 'local') return 'local';
-  if (getActiveFirebaseConfig()) return 'firebase';
-  return 'p2p';
+function isDockGuarded() {
+  return Date.now() < ui.dockGuardUntil;
 }
 
 async function handleCreateRoom() {
-  unlockAudio();
-  ui.homeError = null;
-  ui.canReclaimName = false;
-  const name = ui.playerName.trim();
+  if (ui.busy) return;
+  const name = ui.playerName.trim().slice(0, 20);
   if (!name) {
-    ui.homeError = 'Введите ваше имя';
+    ui.homeError = t('home.err_name');
     render();
     return;
   }
-  const mode = resolveLaunchMode();
-  await runLocked(async () => {
-    const backend = createAndWireBackend(mode);
-    const room = await backend.createRoom(name);
-    saveSession({
-      playerName: name,
-      roomCode: room.code,
-      role: 'host',
-      mode
-    });
-    showToast(`Стол ${room.code} открыт`, 'success');
-  });
+  ui.homeError = null;
+  ui.canReclaimName = false;
+  const mode = ui.homeMode;
+  const attemptId = ++ui.connectAttemptId;
+  ui.connecting = mode !== 'local';
+  ui.connectingCode = '';
+  ui.connectingAction = 'create';
+
+  const backend = createAndWireBackend(mode);
+  const ok = await runLocked(
+    async () => {
+      const room = await backend.createRoom(name);
+      if (!room || attemptId !== ui.connectAttemptId) return;
+      saveSession({ roomCode: room.code, playerName: name, role: 'host', mode });
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+    },
+    {
+      onError: (err) => {
+        if (attemptId !== ui.connectAttemptId) return;
+        ui.connecting = false;
+        ui.homeError = formatError(err);
+        teardownBackend();
+      }
+    }
+  );
+  if (!ok && attemptId === ui.connectAttemptId) ui.connecting = false;
 }
 
-async function handleJoinRoom(overrideCode = null, forceReclaim = false) {
-  unlockAudio();
+async function handleJoinRoom(forceReclaim = false) {
+  if (ui.busy) return;
+  const name = ui.playerName.trim().slice(0, 20);
+  const code = ui.joinCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4);
+  if (!name) {
+    ui.homeError = t('home.err_name');
+    render();
+    return;
+  }
+  if (code.length !== 4) {
+    ui.homeError = t('home.err_code');
+    render();
+    return;
+  }
   ui.homeError = null;
   ui.canReclaimName = false;
-  const name = ui.playerName.trim();
-  const code = (overrideCode || ui.joinCode || '').trim().toUpperCase();
-  if (!name) {
-    ui.homeError = 'Введите ваше имя';
-    render();
-    return;
-  }
-  if (code.length < 4) {
-    ui.homeError = 'Введите 4-значный код комнаты';
-    render();
-    return;
-  }
-  const mode = getActiveFirebaseConfig() ? 'firebase' : 'p2p';
-  await runLocked(async () => {
-    const backend = createAndWireBackend(mode);
-    await backend.joinRoom(code, name, { forceReclaim });
-    saveSession({
-      playerName: name,
-      roomCode: code,
-      role: 'guest',
-      mode
-    });
-    showToast(forceReclaim ? `Место «${name}» восстановлено` : `Вы за столом ${code}`, 'success');
-  });
+  const attemptId = ++ui.connectAttemptId;
+  ui.connecting = true;
+  ui.connectingCode = code;
+  ui.connectingAction = 'join';
+
+  const backend = createAndWireBackend('p2p');
+  const ok = await runLocked(
+    async () => {
+      const room = await backend.joinRoom(code, name, { forceReclaim });
+      if (!room || attemptId !== ui.connectAttemptId) return;
+      saveSession({ roomCode: room.code, playerName: name, role: 'guest', mode: 'p2p' });
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', room.code);
+      window.history.replaceState({}, '', url.toString());
+    },
+    {
+      onError: (err) => {
+        if (attemptId !== ui.connectAttemptId) return;
+        ui.connecting = false;
+        ui.canReclaimName = err?.code === 'NAME_IN_USE';
+        ui.homeError = formatError(err);
+        teardownBackend();
+      }
+    }
+  );
+  if (!ok && attemptId === ui.connectAttemptId) ui.connecting = false;
 }
 
 async function handleResumeSession() {
-  unlockAudio();
+  if (ui.busy) return;
+  const s = canResumeSavedSession();
+  if (!s) return;
+  ui.playerName = s.playerName || '';
+  ui.joinCode = s.roomCode;
   ui.homeError = null;
   ui.canReclaimName = false;
-  const session = loadSession();
-  if (!session?.roomCode) return;
-  ui.playerName = session.playerName || ui.playerName;
-  const mode = session.mode || resolveLaunchMode();
+  const attemptId = ++ui.connectAttemptId;
+  ui.connecting = s.mode !== 'local';
+  ui.connectingCode = s.roomCode;
+  ui.connectingAction = 'resume';
 
-  await runLocked(async () => {
-    const backend = createAndWireBackend(mode);
-    if (session.role === 'host') {
-      await backend.resumeHostRoom(session.roomCode);
-      showToast(`Стол ${session.roomCode} восстановлен`, 'success');
-    } else {
-      await backend.joinRoom(session.roomCode, session.playerName || 'Игрок');
-      showToast(`Снова за столом ${session.roomCode}`, 'success');
+  const backend = createAndWireBackend(s.mode || 'p2p');
+  const ok = await runLocked(
+    async () => {
+      if (s.role === 'host') {
+        await backend.resumeHostRoom(s.roomCode);
+      } else {
+        await backend.joinRoom(s.roomCode, s.playerName, { forceReclaim: false });
+      }
+    },
+    {
+      onError: (err) => {
+        if (attemptId !== ui.connectAttemptId) return;
+        ui.connecting = false;
+        ui.canReclaimName = err?.code === 'NAME_IN_USE';
+        ui.homeError = formatError(err);
+        if (err?.code === 'ROOM_NOT_FOUND' || err?.code === 'NO_SAVED_ROOM') {
+          clearSession();
+        }
+        teardownBackend();
+      }
     }
-  });
+  );
+  if (!ok && attemptId === ui.connectAttemptId) ui.connecting = false;
 }
 
 async function handleReconnectNow() {
-  if (!ui.backend || typeof ui.backend.reconnectNow !== 'function') return;
-  showToast('Переподключаемся…', 'info');
+  if (!ui.backend || ui.backendMode !== 'p2p' || ui.reconnectingNow) return;
+  ui.reconnectingNow = true;
+  updateConnectionUiInPlace();
   try {
     await ui.backend.reconnectNow();
     if (ui.connStatus.state === 'connected') {
-      showToast('Связь восстановлена', 'success');
+      showToast(t('modal.reconnected'), 'success', 2200);
     }
-  } catch (err) {
-    showToast(err?.message || 'Не удалось переподключиться', 'error');
+  } finally {
+    ui.reconnectingNow = false;
+    updateConnectionUiInPlace();
   }
-  updateConnectionUiInPlace();
 }
 
-async function dispatchCmd(command, payload = {}, successMsg = null, overrideActorUid = null) {
-  if (!ui.backend || !ui.roomCode) return;
-  unlockAudio();
-  await runLocked(async () => {
+async function dispatchCmd(command, payload = {}, overrideActorUid = null) {
+  if (!ui.backend) return;
+  if (ui.backendMode === 'local') {
     await ui.backend.dispatch(command, payload, overrideActorUid);
-    if (successMsg) showToast(successMsg, 'success');
-  });
-}
-
-async function handleAddLocalPlayer(customName = null) {
-  if (!isLocalMode() || !ui.room) return;
-  const existingNames = new Set(ui.room.state.players.map((p) => p.name.toLowerCase()));
-  const trimmed = (customName || ui.localAddName || '').trim();
-  const nextName =
-    trimmed ||
-    LOCAL_SAMPLE_NAMES.find((n) => !existingNames.has(n.toLowerCase())) ||
-    `Игрок ${ui.room.state.players.length + 1}`;
-  const botUid = 'local_p_' + Math.random().toString(36).slice(2, 8);
-  ui.localAddName = '';
-  await dispatchCmd('join', { name: nextName }, `${nextName} за столом`, botUid);
-}
-
-async function handleAddManualOnlinePlayer() {
-  if (!isHost() || !ui.room) return;
-  const name = (ui.manualAddName || '').trim();
-  if (!name) {
-    showToast('Введите имя игрока', 'error');
-    return;
+  } else {
+    await ui.backend.dispatch(command, payload);
   }
-  ui.manualAddName = '';
-  await dispatchCmd('host_add_player', { name }, `${name} добавлен(а)`);
 }
 
-async function handleCopyInvite() {
-  if (!ui.roomCode) return;
-  const url = getInviteUrl(ui.roomCode);
+async function copyText(text, successMsg) {
   try {
-    await navigator.clipboard.writeText(url);
-    showToast('Ссылка-приглашение скопирована', 'success');
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    showToast(successMsg || t('toast.copied'), 'success', 2000);
   } catch {
-    showToast(`Код комнаты: ${ui.roomCode}`, 'info');
+    showToast(t('toast.copy_fail'), 'error', 2400);
   }
 }
 
-async function handleBetAction(action, raiseTo = null, asHostProxy = false) {
-  clearAllInArm();
-  ui.raiseOpen = false;
-  ui.hostProxyOpen = false;
-  const cmd = asHostProxy ? 'host_act_for_turn' : 'bet';
-  await dispatchCmd(cmd, { action, raiseTo });
-}
-
-async function handleConfirmShowdown() {
-  if (!ui.room) return;
-  const winnersByPotId = {};
-  for (const pot of ui.room.state.pots) {
-    const sel = ui.showdownSelection[pot.id];
-    winnersByPotId[pot.id] = sel ? Array.from(sel) : [];
-  }
-  await dispatchCmd('resolve_showdown', { winnersByPotId });
-}
-
-// ==================== RENDERING ====================
+// ==================== RENDERING ORCHESTRATION ====================
 
 function render() {
-  const prevScrollY = window.scrollY;
-  if (!ui.room && ui.roomCode) {
-    renderConnecting();
-  } else if (!ui.room) {
-    renderHome();
-  } else if (ui.room.state.phase === 'lobby') {
-    renderLobby();
+  const hasTopbar = Boolean(ui.room);
+  document.body.classList.toggle('has-topbar', hasTopbar);
+  document.body.classList.toggle('modal-open', Boolean(ui.activeModal));
+
+  const viewKey = ui.room
+    ? (ui.room.state.phase === 'lobby' ? 'lobby' : 'table')
+    : (ui.connecting ? 'connecting' : 'home');
+  const viewChanged = ui.lastViewKey !== null && ui.lastViewKey !== viewKey;
+
+  // Capture focus & scroll positions before DOM update
+  const activeEl = document.activeElement;
+  const activeId = activeEl && appEl.contains(activeEl) ? activeEl.id : null;
+  const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+  const selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+  const prevScrollY = window.scrollY || 0;
+  const prevDemoScrollLeft = appEl.querySelector('.demo-pills')?.scrollLeft || 0;
+  const prevShowdownScrollTop = appEl.querySelector('.showdown-panel')?.scrollTop || 0;
+
+  if (viewKey === 'home') {
+    appEl.innerHTML = renderHome();
+    bindHomeEvents();
+  } else if (viewKey === 'connecting') {
+    appEl.innerHTML = renderConnecting();
+    bindConnectingEvents();
+  } else if (viewKey === 'lobby') {
+    appEl.innerHTML = renderLobby();
+    bindCommonTopbarEvents();
+    bindLobbyEvents();
   } else {
-    renderTable();
+    appEl.innerHTML = renderTable();
+    bindCommonTopbarEvents();
+    bindTableEvents();
   }
+
+  // Restore scroll cleanly (never use behavior:'instant' — breaks older iOS Safari)
+  if (viewChanged) {
+    window.scrollTo(0, 0);
+  } else if (prevScrollY > 0 && ui.room) {
+    window.scrollTo(0, prevScrollY);
+  }
+
+  const demoPills = appEl.querySelector('.demo-pills');
+  if (demoPills && prevDemoScrollLeft > 0) demoPills.scrollLeft = prevDemoScrollLeft;
+
+  const showdownPanel = appEl.querySelector('.showdown-panel');
+  if (showdownPanel && prevShowdownScrollTop > 0) showdownPanel.scrollTop = prevShowdownScrollTop;
+
+  if (activeId) {
+    const restored = document.getElementById(activeId);
+    if (restored && typeof restored.focus === 'function') {
+      restored.focus({ preventScroll: true });
+      if (selStart !== null && typeof restored.setSelectionRange === 'function') {
+        try { restored.setSelectionRange(selStart, selEnd ?? selStart); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  ui.lastViewKey = viewKey;
   renderModal();
-  if (ui.room && prevScrollY > 0) {
-    window.scrollTo({ top: prevScrollY, behavior: 'instant' });
-  }
 }
 
-function renderConnecting() {
-  appEl.innerHTML = `
-    <section class="connecting-view">
-      <span class="spinner spinner-lg" aria-hidden="true"></span>
-      <div class="connecting-code">${escapeHtml(ui.roomCode)}</div>
-      <p class="connecting-text">Подключаемся к столу…</p>
-      <button id="btn-cancel-connect" class="btn btn-sm btn-ghost">Отмена</button>
-    </section>
+// ==================== PREFERENCE SWITCHERS ====================
+
+function renderPrefSwitchers() {
+  const lang = getLang();
+  const langBtns = SUPPORTED_LANGS.map((code) => {
+    const active = code === lang ? 'active' : '';
+    return `<button type="button" class="seg-mini-btn ${active}" data-set-lang="${code}">${code.toUpperCase()}</button>`;
+  }).join('');
+
+  const themeBtns = [
+    ['kawaii', t('theme.kawaii')],
+    ['kawaii-night', t('theme.kawaii_night')],
+    ['cardroom', t('theme.cardroom')]
+  ].map(([id, label]) => {
+    const active = id === ui.theme ? 'active' : '';
+    return `<button type="button" class="seg-mini-btn ${active}" data-set-theme="${id}">${escapeHtml(label)}</button>`;
+  }).join('');
+
+  return `
+    <div class="pref-bar">
+      <div class="seg-mini" role="group" aria-label="${escapeHtml(t('lang.label'))}">${langBtns}</div>
+      <div class="seg-mini" role="group" aria-label="${escapeHtml(t('theme.label'))}">${themeBtns}</div>
+    </div>
   `;
-  document.getElementById('btn-cancel-connect')?.addEventListener('click', () => {
-    teardownBackend();
-    render();
+}
+
+function bindPrefSwitcherEvents(rootEl) {
+  rootEl.querySelectorAll('[data-set-lang]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextLang = btn.getAttribute('data-set-lang');
+      setLang(nextLang);
+      ui.homeError = null;
+      ui.renderedModalKey = null;
+      render();
+    });
+  });
+  rootEl.querySelectorAll('[data-set-theme]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextTheme = btn.getAttribute('data-set-theme');
+      applyTheme(nextTheme);
+      ui.renderedModalKey = null;
+      render();
+    });
   });
 }
 
-function canResumeSavedSession(session) {
-  if (!session?.roomCode) return false;
-  if (session.mode === 'p2p' && session.role === 'host') {
-    return Boolean(getSavedHostRoom(session.roomCode));
-  }
-  return true;
-}
+// ==================== HOME & CONNECTING VIEWS ====================
 
 function renderHome() {
-  const session = loadSession();
-  const canResume = canResumeSavedSession(session);
-  const isLocal = ui.preferredMode === 'local';
+  const resume = canResumeSavedSession();
+  const resumeHtml = resume
+    ? `
+      <div class="resume-bar">
+        <div>
+          <div class="resume-title">${escapeHtml(t('home.resume_title', { code: resume.roomCode }))}</div>
+          <div class="resume-meta">${escapeHtml(t('home.resume_meta', {
+            name: resume.playerName || t('common.player'),
+            mode: resume.mode === 'local' ? t('home.mode_local') : t('home.mode_p2p')
+          }))}</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-resume-session" ${ui.busy ? 'disabled' : ''}>
+          ${escapeHtml(t('home.resume_btn'))}
+        </button>
+      </div>
+    `
+    : '';
 
-  appEl.innerHTML = `
-    <section class="home-view">
+  const isCreate = ui.homeTab === 'create';
+  const createModeHtml = isCreate
+    ? `
+      <div class="mode-pills" role="group">
+        <button type="button" class="mode-pill ${ui.homeMode === 'p2p' ? 'active' : ''}" data-home-mode="p2p">
+          ${ICONS.wifi} ${escapeHtml(t('home.mode_p2p'))}
+        </button>
+        <button type="button" class="mode-pill ${ui.homeMode === 'local' ? 'active' : ''}" data-home-mode="local">
+          ${ICONS.phone} ${escapeHtml(t('home.mode_local'))}
+        </button>
+      </div>
+    `
+    : `
+      <div class="field">
+        <label class="field-label" for="input-code">${escapeHtml(t('home.code_label'))}</label>
+        <input
+          id="input-code"
+          class="input input-code"
+          type="text"
+          maxlength="4"
+          autocomplete="off"
+          autocapitalize="characters"
+          inputmode="text"
+          placeholder="${escapeHtml(t('home.code_placeholder'))}"
+          value="${escapeHtml(ui.joinCode)}"
+        />
+      </div>
+    `;
+
+  const errorHtml = ui.homeError
+    ? `<div class="form-error" role="alert">${escapeHtml(ui.homeError)}</div>`
+    : '';
+
+  const reclaimBtnHtml = ui.canReclaimName && !isCreate
+    ? `<button type="button" class="btn btn-warn-soft btn-block" id="btn-reclaim-seat" ${ui.busy ? 'disabled' : ''}>
+        ${escapeHtml(t('home.reclaim_btn', { name: ui.playerName.trim() }))}
+      </button>`
+    : '';
+
+  const submitLabel = isCreate
+    ? (ui.homeMode === 'local' ? t('home.create_local_btn') : (ui.busy ? t('home.creating') : t('home.create_btn')))
+    : (ui.busy ? t('home.joining') : t('home.join_btn'));
+
+  return `
+    <div class="home-view">
+      ${renderPrefSwitchers()}
+
       <header class="brand-header">
         ${renderBrandChipSvg()}
-        <div class="brand-title">
-          <h1>Фишки для покера</h1>
-          <p class="brand-subtitle">Живые карты — фишки и банки в телефоне</p>
-          <p class="brand-specs">${STARTING_CHIPS} фишек · Блайнды ${SMALL_BLIND}/${BIG_BLIND} · Лимит ${ALCOHOL_PORTION_LIMIT}</p>
+        <div>
+          <h1 class="brand-title">${escapeHtml(t('brand.name'))}</h1>
+          <p class="brand-tagline">${escapeHtml(t('app.tagline'))}</p>
         </div>
       </header>
 
-      ${
-        canResume
-          ? `
-        <div class="resume-bar">
-          <div class="resume-info">
-            <strong>Вернуться в <span class="mono">${escapeHtml(session.roomCode)}</span></strong>
-            <span>${session.role === 'host' ? 'Ведущий' : 'Игрок'} · ${escapeHtml(session.playerName || 'Игрок')}</span>
-          </div>
-          <button id="btn-resume" class="btn btn-sm btn-primary" ${ui.busy ? 'disabled' : ''}>Войти</button>
+      ${resumeHtml}
+
+      <section class="card">
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" class="tab-btn ${isCreate ? 'active' : ''}" data-home-tab="create">
+            ${escapeHtml(t('home.tab_create'))}
+          </button>
+          <button type="button" role="tab" class="tab-btn ${!isCreate ? 'active' : ''}" data-home-tab="join">
+            ${escapeHtml(t('home.tab_join'))}
+          </button>
         </div>
-      `
-          : ''
-      }
 
-      <div class="entry-panel">
-        ${
-          !isLocal
-            ? `
-          <div class="tab-switch" role="tablist">
-            <button id="tab-join" type="button" role="tab" aria-selected="${ui.homeTab === 'join'}" class="${ui.homeTab === 'join' ? 'active' : ''}">
-              Войти
-            </button>
-            <button id="tab-create" type="button" role="tab" aria-selected="${ui.homeTab === 'create'}" class="${ui.homeTab === 'create' ? 'active' : ''}">
-              Создать
-            </button>
-          </div>
-        `
-            : ''
-        }
-
-        <form id="home-form" class="entry-form" novalidate>
+        <form id="home-form" class="home-form" novalidate>
           <div class="field">
-            <label for="input-name">${isLocal ? 'Имя ведущего' : 'Имя за столом'}</label>
+            <label class="field-label" for="input-name">${escapeHtml(t('home.name_label'))}</label>
             <input
               id="input-name"
               class="input"
               type="text"
               maxlength="20"
               autocomplete="nickname"
-              placeholder="Например, Никита"
+              placeholder="${escapeHtml(t('home.name_placeholder'))}"
               value="${escapeHtml(ui.playerName)}"
             />
           </div>
 
-          ${
-            !isLocal && ui.homeTab === 'join'
-              ? `
-            <div class="field">
-              <label for="input-code">Код комнаты</label>
-              <input
-                id="input-code"
-                class="input input-code"
-                type="text"
-                maxlength="6"
-                autocomplete="off"
-                autocapitalize="characters"
-                placeholder="K7M4"
-                value="${escapeHtml(ui.joinCode)}"
-              />
-            </div>
-          `
-              : ''
-          }
+          ${createModeHtml}
+          ${errorHtml}
+          ${reclaimBtnHtml}
 
-          ${
-            ui.homeError
-              ? `
-            <div class="form-error" role="alert">
-              <p>${escapeHtml(ui.homeError)}</p>
-              ${
-                ui.canReclaimName && !isLocal && ui.homeTab === 'join'
-                  ? `<button id="btn-reclaim-seat" type="button" class="btn btn-sm btn-secondary btn-full" ${ui.busy ? 'disabled' : ''}>Занять своё место</button>`
-                  : ''
-              }
-            </div>
-          `
-              : ''
-          }
-
-          ${
-            !isLocal && ui.homeTab === 'join'
-              ? `
-            <button id="btn-submit-join" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
-              ${ui.busy ? '<span class="spinner" aria-hidden="true"></span>Подключаемся…' : 'Войти за стол'}
-            </button>
-          `
-              : `
-            <button id="btn-submit-create" type="submit" class="btn btn-primary btn-full" ${ui.busy ? 'disabled' : ''}>
-              ${
-                ui.busy
-                  ? '<span class="spinner" aria-hidden="true"></span>Открываем стол…'
-                  : isLocal
-                    ? 'Открыть стол на этом телефоне'
-                    : 'Создать комнату'
-              }
-            </button>
-          `
-          }
+          <button type="submit" class="btn btn-primary btn-block" id="btn-home-submit" ${ui.busy ? 'disabled' : ''}>
+            ${escapeHtml(submitLabel)}
+          </button>
         </form>
-      </div>
+      </section>
 
-      <div class="mode-selector" role="radiogroup" aria-label="Режим игры">
-        <button id="mode-p2p" class="mode-option ${!isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${!isLocal}">
-          <strong>У каждого свой телефон</strong>
-          <span>Работает на Safari, Chrome, Firefox и через мобильный интернет</span>
-        </button>
-        <button id="mode-local" class="mode-option ${isLocal ? 'active' : ''}" type="button" role="radio" aria-checked="${isLocal}">
-          <strong>Один телефон на столе</strong>
-          <span>Все ходят с одного экрана — работает даже без интернета</span>
-        </button>
-      </div>
-
-      <details class="rules-disclosure">
-        <summary>
-          <span>Правила стола</span>
-          ${icon('chevronDown', 'disclosure-chevron')}
-        </summary>
-        <dl class="rules-grid">
-          <div>
-            <dt>Старт и блайнды</dt>
-            <dd>${STARTING_CHIPS} фишек, блайнды ${SMALL_BLIND}/${BIG_BLIND}, побочные банки.</dd>
-          </div>
-          <div>
-            <dt>Нет фишек</dt>
-            <dd>Порция (или б/а / пропуск), затем +${STARTING_CHIPS}.</dd>
-          </div>
-          <div>
-            <dt>${SHOWDOWN_LOSS_SIP_THRESHOLD} поражения</dt>
-            <dd>На вскрытии подряд — глоток. Пас не считается.</dd>
-          </div>
-          <div>
-            <dt>Лимит ${ALCOHOL_PORTION_LIMIT} порции</dt>
-            <dd>Глотки не в счёт. Дальше — вода или задание.</dd>
-          </div>
-        </dl>
+      <details class="rules-disclosure" id="rules-disclosure" ${ui.rulesOpen ? 'open' : ''}>
+        <summary>${escapeHtml(t('home.rules_summary'))}</summary>
+        <ul class="rules-list">
+          <li>${escapeHtml(t('home.rule_chips', { chips: tp('chips', STARTING_CHIPS), sb: SMALL_BLIND, bb: BIG_BLIND }))}</li>
+          <li>${escapeHtml(t('home.rule_cards'))}</li>
+          <li>${escapeHtml(t('home.rule_bust', { chips: STARTING_CHIPS, limit: ALCOHOL_PORTION_LIMIT }))}</li>
+          <li>${escapeHtml(t('home.rule_sip', { limit: ALCOHOL_PORTION_LIMIT }))}</li>
+          <li>${escapeHtml(t('home.rule_p2p'))}</li>
+        </ul>
       </details>
-    </section>
+    </div>
   `;
-
-  document.getElementById('tab-join')?.addEventListener('click', () => {
-    ui.homeTab = 'join';
-    ui.homeError = null;
-    ui.canReclaimName = false;
-    render();
-  });
-  document.getElementById('tab-create')?.addEventListener('click', () => {
-    ui.homeTab = 'create';
-    ui.homeError = null;
-    ui.canReclaimName = false;
-    render();
-  });
-  document.getElementById('mode-p2p')?.addEventListener('click', () => {
-    ui.preferredMode = 'p2p';
-    ui.homeError = null;
-    ui.canReclaimName = false;
-    render();
-  });
-  document.getElementById('mode-local')?.addEventListener('click', () => {
-    ui.preferredMode = 'local';
-    ui.homeError = null;
-    ui.canReclaimName = false;
-    render();
-  });
-  document.getElementById('input-name')?.addEventListener('input', (e) => {
-    ui.playerName = e.target.value;
-    if (ui.homeError) {
-      ui.homeError = null;
-      ui.canReclaimName = false;
-      document.querySelector('.form-error')?.remove();
-    }
-  });
-  document.getElementById('input-code')?.addEventListener('input', (e) => {
-    ui.joinCode = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    e.target.value = ui.joinCode;
-    if (ui.homeError) {
-      ui.homeError = null;
-      ui.canReclaimName = false;
-      document.querySelector('.form-error')?.remove();
-    }
-  });
-  document.getElementById('btn-reclaim-seat')?.addEventListener('click', () => {
-    handleJoinRoom(null, true);
-  });
-  document.getElementById('home-form')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    if (!isLocal && ui.homeTab === 'join') handleJoinRoom();
-    else handleCreateRoom();
-  });
-  document.getElementById('btn-resume')?.addEventListener('click', handleResumeSession);
 }
 
-function renderTopbar(contextText) {
-  const undoCount = ui.room?.history?.length || 0;
-  const st = ui.connStatus || {};
-  const dotClass = getDotClass(st);
+function bindHomeEvents() {
+  bindPrefSwitcherEvents(appEl);
+
+  const resumeBtn = document.getElementById('btn-resume-session');
+  if (resumeBtn) resumeBtn.addEventListener('click', () => handleResumeSession());
+
+  appEl.querySelectorAll('[data-home-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.homeTab = btn.getAttribute('data-home-tab');
+      ui.homeError = null;
+      ui.canReclaimName = false;
+      render();
+    });
+  });
+
+  appEl.querySelectorAll('[data-home-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.homeMode = btn.getAttribute('data-home-mode');
+      ui.homeError = null;
+      render();
+    });
+  });
+
+  const nameInput = document.getElementById('input-name');
+  if (nameInput) {
+    nameInput.addEventListener('input', (e) => {
+      ui.playerName = e.target.value;
+    });
+  }
+
+  const codeInput = document.getElementById('input-code');
+  if (codeInput) {
+    codeInput.addEventListener('input', (e) => {
+      ui.joinCode = e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4);
+      e.target.value = ui.joinCode;
+      ui.canReclaimName = false;
+    });
+  }
+
+  const form = document.getElementById('home-form');
+  if (form) {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (ui.homeTab === 'create') handleCreateRoom();
+      else handleJoinRoom(false);
+    });
+  }
+
+  const reclaimBtn = document.getElementById('btn-reclaim-seat');
+  if (reclaimBtn) {
+    reclaimBtn.addEventListener('click', () => handleJoinRoom(true));
+  }
+
+  const rules = document.getElementById('rules-disclosure');
+  if (rules) {
+    rules.addEventListener('toggle', () => {
+      ui.rulesOpen = rules.open;
+    });
+  }
+}
+
+function renderConnecting() {
+  const subtitle = ui.connectingAction === 'create'
+    ? t('conn.opening')
+    : ui.connectingAction === 'resume'
+      ? t('conn.resuming', { code: ui.connectingCode })
+      : t('conn.joining', { code: ui.connectingCode });
+  const statusLine = getConnLabel();
+
+  return `
+    <div class="connecting-view">
+      <div class="spinner" aria-hidden="true"></div>
+      <h2 class="modal-title">${escapeHtml(t('conn.title'))}</h2>
+      <p class="modal-body-text">${escapeHtml(statusLine || subtitle)}</p>
+      <button type="button" class="btn btn-secondary" id="btn-cancel-connect">
+        ${escapeHtml(t('conn.cancel'))}
+      </button>
+    </div>
+  `;
+}
+
+function bindConnectingEvents() {
+  const btn = document.getElementById('btn-cancel-connect');
+  if (btn) {
+    btn.addEventListener('click', () => {
+      ui.connectAttemptId++;
+      ui.connecting = false;
+      ui.busy = false;
+      ui.homeError = null;
+      teardownBackend();
+    });
+  }
+}
+
+// ==================== TOPBAR & LOCAL SWITCHER ====================
+
+function renderTopbar() {
+  const room = ui.room;
+  const state = room.state;
+  const host = isHost();
+  const historyLen = ui.backendMode === 'p2p' && !host ? (room.historyCount || 0) : (room.history?.length || 0);
+  const isOnline = ui.connStatus.state === 'connected';
+  const dotClass = isOnline ? '' : (ui.connStatus.state === 'connecting' ? 'connecting' : 'reconnecting');
+  const contextText = state.phase === 'lobby'
+    ? t('topbar.lobby')
+    : t('topbar.hand', { n: state.handNumber });
+
+  const pillLabel = ui.backendMode === 'local'
+    ? escapeHtml(t('topbar.local_badge', { code: room.code }))
+    : `${escapeHtml(room.code)} ${ICONS.qr}`;
+  const pillTitle = ui.backendMode === 'local'
+    ? t('conn.local')
+    : t('topbar.copy_code', { code: room.code });
+
+  const reconnBtn = ui.backendMode === 'p2p' && !isOnline
+    ? `<button type="button" class="reconn-badge" id="btn-topbar-reconnect">${escapeHtml(getConnLabel() || t('conn.reconnecting'))}</button>`
+    : `<button type="button" class="reconn-badge hidden" id="btn-topbar-reconnect"></button>`;
+
+  const undoBtn = host
+    ? `<button type="button" class="icon-btn" id="btn-top-undo" title="${escapeHtml(t('topbar.undo'))}" aria-label="${escapeHtml(t('topbar.undo'))}" ${historyLen === 0 || ui.busy ? 'disabled' : ''}>${ICONS.undo}</button>`
+    : '';
 
   return `
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-room-pill" class="room-pill" title="Код комнаты и QR" aria-label="Код комнаты ${escapeHtml(ui.room.code)} и QR-код">
-          <span class="conn-dot ${dotClass}" aria-hidden="true"></span>
-          <span>${escapeHtml(ui.room.code)}</span>
-          ${!isLocalMode() ? icon('qr', 'icon-sm') : ''}
+        <button type="button" class="room-pill" id="btn-room-pill" title="${escapeHtml(pillTitle)}">
+          <span class="conn-dot ${dotClass}"></span>
+          <span>${pillLabel}</span>
         </button>
+        ${reconnBtn}
         <span class="topbar-context">${escapeHtml(contextText)}</span>
-        <span id="topbar-conn-slot">
-          ${
-            st.state === 'reconnecting'
-              ? '<button id="btn-reconn-badge" type="button" class="reconn-badge" title="Нажмите, чтобы переподключиться">Связь…</button>'
-              : ui.backend?.mode === 'p2p' && isHost() && st.peersOnline > 0
-                ? `<span class="peers-badge tabular">+${st.peersOnline}</span>`
-                : ''
-          }
-        </span>
       </div>
       <div class="topbar-actions">
-        ${
-          isHost() && undoCount > 0
-            ? `<button id="btn-top-undo" class="icon-btn" title="Отменить последний шаг" aria-label="Отменить последний шаг (${undoCount})" ${ui.busy ? 'disabled' : ''}>
-                 ${icon('undo')}
-                 <span class="count-badge tabular">${undoCount}</span>
-               </button>`
-            : ''
-        }
-        <button id="btn-top-sound" class="icon-btn" title="${ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода'}" aria-label="${ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода'}">
-          ${icon(ui.soundEnabled ? 'volume' : 'volumeOff')}
+        ${undoBtn}
+        <button type="button" class="icon-btn ${ui.soundEnabled ? 'is-active' : ''}" id="btn-top-sound" title="${escapeHtml(ui.soundEnabled ? t('topbar.sound_on') : t('topbar.sound_off'))}" aria-label="${escapeHtml(ui.soundEnabled ? t('topbar.sound_on') : t('topbar.sound_off'))}">
+          ${ui.soundEnabled ? ICONS.soundOn : ICONS.soundOff}
         </button>
-        <button id="btn-top-log" class="icon-btn" title="История стола" aria-label="История стола">${icon('log')}</button>
-        <button id="btn-top-settings" class="icon-btn" title="Настройки стола" aria-label="Настройки стола">${icon('settings')}</button>
+        <button type="button" class="icon-btn" id="btn-top-log" title="${escapeHtml(t('topbar.log'))}" aria-label="${escapeHtml(t('topbar.log'))}">${ICONS.log}</button>
+        <button type="button" class="icon-btn" id="btn-top-settings" title="${escapeHtml(t('topbar.settings'))}" aria-label="${escapeHtml(t('topbar.settings'))}">${ICONS.settings}</button>
       </div>
     </header>
   `;
 }
 
-function renderLocalSwitcherBar() {
-  if (!isLocalMode() || !ui.room) return '';
-  const players = ui.room.state.players;
-  const activeUid = myUid();
+function renderLocalStrip() {
+  if (ui.backendMode !== 'local' || !ui.room) return '';
+  const uid = myUid();
+  const chips = ui.room.state.players.map((p) => {
+    const active = p.uid === uid ? 'active' : '';
+    return `<button type="button" class="demo-player-chip ${active}" data-local-uid="${escapeHtml(p.uid)}">${escapeHtml(p.name)}</button>`;
+  }).join('');
+
   return `
     <div class="demo-strip">
-      <div class="demo-strip-head">
-        <span class="demo-label">Один телефон · активный игрок</span>
-        <label class="demo-autofollow">
-          <input id="chk-local-autofollow" type="checkbox" ${ui.localAutoFollow ? 'checked' : ''} />
-          Авто-ход
-        </label>
-      </div>
-      <div class="demo-pills">
-        ${players
-          .map(
-            (p) => `
-          <button
-            class="demo-player-chip ${p.uid === activeUid ? 'active' : ''}"
-            data-local-uid="${escapeHtml(p.uid)}"
-          >
-            ${p.isHost ? '<span class="demo-host-dot" aria-hidden="true"></span>' : ''}${escapeHtml(p.name)}
-          </button>
-        `
-          )
-          .join('')}
-      </div>
+      <div class="demo-pills">${chips}</div>
+      <label class="demo-auto-label">
+        <input type="checkbox" id="chk-local-auto" ${ui.localAutoFollow ? 'checked' : ''} />
+        <span>${escapeHtml(t('local.auto'))}</span>
+      </label>
     </div>
   `;
 }
 
-function bindTopbarEvents() {
-  document.getElementById('btn-room-pill')?.addEventListener('click', () => {
-    ui.activeModal = 'qr';
-    renderModal();
-  });
-  document.getElementById('btn-reconn-badge')?.addEventListener('click', handleReconnectNow);
-  document.getElementById('btn-top-undo')?.addEventListener('click', () => {
-    dispatchCmd('undo', {}, 'Последний шаг отменён');
-  });
-  document.getElementById('btn-top-sound')?.addEventListener('click', () => {
-    ui.soundEnabled = !ui.soundEnabled;
-    safeSet(SOUND_KEY, ui.soundEnabled ? '1' : '0');
-    if (ui.soundEnabled) {
-      unlockAudio();
-      playStreetCue();
-    }
-    const btn = document.getElementById('btn-top-sound');
-    if (btn) {
-      const label = ui.soundEnabled ? 'Выключить звук хода' : 'Включить звук хода';
-      btn.title = label;
-      btn.setAttribute('aria-label', label);
-      btn.innerHTML = icon(ui.soundEnabled ? 'volume' : 'volumeOff');
-    }
-  });
-  document.getElementById('btn-top-log')?.addEventListener('click', () => {
-    ui.activeModal = 'log';
-    renderModal();
-  });
-  document.getElementById('btn-top-settings')?.addEventListener('click', () => {
-    ui.activeModal = 'settings';
-    renderModal();
-  });
-  document.getElementById('chk-local-autofollow')?.addEventListener('change', (e) => {
-    ui.localAutoFollow = e.target.checked;
-  });
-  document.querySelectorAll('[data-local-uid]').forEach((btn) => {
+function bindCommonTopbarEvents() {
+  const pill = document.getElementById('btn-room-pill');
+  if (pill) {
+    pill.addEventListener('click', () => {
+      if (ui.backendMode === 'local') {
+        showToast(t('toast.local_no_qr'), 'info', 2500);
+        return;
+      }
+      ui.activeModal = { type: 'qr' };
+      renderModal();
+    });
+  }
+
+  const reconn = document.getElementById('btn-topbar-reconnect');
+  if (reconn) {
+    reconn.addEventListener('click', () => handleReconnectNow());
+  }
+
+  const undoBtn = document.getElementById('btn-top-undo');
+  if (undoBtn) {
+    undoBtn.addEventListener('click', () => runLocked(() => dispatchCmd('undo', {}, ui.room.hostUid)));
+  }
+
+  const soundBtn = document.getElementById('btn-top-sound');
+  if (soundBtn) {
+    soundBtn.addEventListener('click', async () => {
+      ui.soundEnabled = !ui.soundEnabled;
+      safeSetPref(SOUND_KEY, ui.soundEnabled ? '1' : '0');
+      if (ui.soundEnabled) {
+        await unlockAudio();
+        playDealCue();
+      }
+      render();
+    });
+  }
+
+  const logBtn = document.getElementById('btn-top-log');
+  if (logBtn) {
+    logBtn.addEventListener('click', () => {
+      ui.activeModal = { type: 'log' };
+      renderModal();
+    });
+  }
+
+  const settingsBtn = document.getElementById('btn-top-settings');
+  if (settingsBtn) {
+    settingsBtn.addEventListener('click', () => {
+      ui.activeModal = { type: 'settings' };
+      renderModal();
+    });
+  }
+
+  appEl.querySelectorAll('[data-local-uid]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const targetUid = btn.getAttribute('data-local-uid');
-      ui.localAutoFollow = false;
+      if (ui.localAutoFollow) {
+        ui.localAutoFollow = false;
+        showToast(t('local.auto_off_toast'), 'info', 1800);
+      }
       ui.backend.setActiveUid(targetUid);
+      ui.raiseOpen = false;
+      clearArmTimers();
       render();
     });
   });
+
+  const autoChk = document.getElementById('chk-local-auto');
+  if (autoChk) {
+    autoChk.addEventListener('change', (e) => {
+      ui.localAutoFollow = Boolean(e.target.checked);
+      if (ui.localAutoFollow && ui.room?.state?.turnUid) {
+        ui.backend.setActiveUid(ui.room.state.turnUid);
+      }
+      render();
+    });
+  }
 }
+
+// ==================== LOBBY VIEW ====================
 
 function renderLobby() {
-  const players = ui.room.state.players;
+  const room = ui.room;
+  const players = room.state.players;
   const host = isHost();
-  const canStart = players.length >= 2;
-  const p2pHost = ui.backend?.mode === 'p2p' && host;
+  const uid = myUid();
+  const isLocal = ui.backendMode === 'local';
 
-  appEl.innerHTML = `
-    ${renderTopbar('Лобби')}
-    ${renderLocalSwitcherBar()}
-    <section class="lobby-body">
-      ${
-        !isLocalMode()
-          ? `
-        <div class="invite-hero">
-          <span class="invite-label">Код комнаты</span>
-          <div class="invite-code-big">${escapeHtml(ui.room.code)}</div>
-          <div class="invite-btns">
-            <button id="btn-copy-link" class="btn btn-sm btn-secondary">
-              ${icon('copy', 'icon-sm')}
-              <span>Ссылка</span>
-            </button>
-            <button id="btn-show-qr" class="btn btn-sm btn-secondary">
-              ${icon('qr', 'icon-sm')}
-              <span>QR-код</span>
-            </button>
-          </div>
-          ${
-            p2pHost
-              ? '<p class="host-keep-tip">Ваш телефон держит стол — не закрывайте вкладку во время игры.</p>'
-              : ''
-          }
+  const inviteHtml = isLocal
+    ? ''
+    : `
+      <section class="card invite-card">
+        <div class="invite-code-big">${escapeHtml(room.code)}</div>
+        <p class="invite-hint">${escapeHtml(t('lobby.code_hint'))}</p>
+        <div class="invite-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-link">${ICONS.copy} ${escapeHtml(t('lobby.copy_link'))}</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-open-qr">${ICONS.qr} ${escapeHtml(t('lobby.show_qr'))}</button>
         </div>
-      `
-          : ''
-      }
+      </section>
+    `;
 
-      <div class="roster-panel">
-        <div class="roster-head">
-          <h2>Рассадка · ${players.length}</h2>
-          <span>По часовой стрелке</span>
+  const rowsHtml = players.map((p, idx) => {
+    const canEdit = host || p.uid === uid;
+    const isSelf = p.uid === uid;
+    const isManual = p.uid.startsWith('manual_');
+    const hostBadge = p.isHost ? `<span class="badge-sm badge-host">${escapeHtml(t('common.host'))}</span>` : '';
+    const youBadge = isSelf && !isLocal ? `<span class="badge-sm badge-you">${escapeHtml(t('common.you'))}</span>` : '';
+    const manualBadge = !isLocal && isManual ? `<span class="badge-sm badge-manual">${escapeHtml(t('common.no_phone'))}</span>` : '';
+
+    const editBtn = canEdit
+      ? `<button type="button" class="mini-btn" data-edit-uid="${escapeHtml(p.uid)}" title="${escapeHtml(t('lobby.edit_name'))}" aria-label="${escapeHtml(t('lobby.edit_name'))}">${ICONS.edit}</button>`
+      : '';
+
+    const upBtn = host
+      ? (idx > 0
+          ? `<button type="button" class="mini-btn" data-move-uid="${escapeHtml(p.uid)}" data-move-dir="-1" title="${escapeHtml(t('lobby.move_up'))}" aria-label="${escapeHtml(t('lobby.move_up'))}">${ICONS.up}</button>`
+          : `<span class="mini-btn-spacer"></span>`)
+      : '';
+
+    const downBtn = host
+      ? (idx < players.length - 1
+          ? `<button type="button" class="mini-btn" data-move-uid="${escapeHtml(p.uid)}" data-move-dir="1" title="${escapeHtml(t('lobby.move_down'))}" aria-label="${escapeHtml(t('lobby.move_down'))}">${ICONS.down}</button>`
+          : `<span class="mini-btn-spacer"></span>`)
+      : '';
+
+    const canKick = host && p.uid !== room.hostUid && players.length > 1;
+    const kickBtn = canKick
+      ? `<button type="button" class="mini-btn mini-btn-danger" data-kick-uid="${escapeHtml(p.uid)}" data-kick-name="${escapeHtml(p.name)}" title="${escapeHtml(t('lobby.remove_player'))}" aria-label="${escapeHtml(t('lobby.remove_player'))}">${ICONS.close}</button>`
+      : '';
+
+    return `
+      <div class="roster-row">
+        <div class="roster-main">
+          <span class="roster-idx">${idx + 1}</span>
+          <span class="roster-name">${escapeHtml(p.name)}</span>
+          ${hostBadge}${youBadge}${manualBadge}
         </div>
+        <div class="roster-controls">
+          ${editBtn}${upBtn}${downBtn}${kickBtn}
+        </div>
+      </div>
+    `;
+  }).join('');
 
-        ${players
-          .map(
-            (p, idx) => `
-          <div class="roster-row">
-            <div class="roster-left">
-              <span class="seat-num-mono tabular">${String(idx + 1).padStart(2, '0')}</span>
-              <div class="roster-name-wrap">
-                <div class="roster-name-line">
-                  <strong>${escapeHtml(p.name)}</strong>
-                  ${p.uid === myUid() ? '<span class="seat-me-tag">вы</span>' : ''}
-                </div>
-                ${p.isHost ? '<span class="roster-role">ведущий</span>' : ''}
-              </div>
-            </div>
-            ${
-              host
-                ? `
-              <div class="seat-controls">
-                <button class="mini-btn" data-move-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Поднять ${escapeHtml(p.name)} выше">${icon('chevronUp', 'icon-sm')}</button>
-                <button class="mini-btn" data-move-down="${escapeHtml(p.uid)}" ${idx === players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Опустить ${escapeHtml(p.name)} ниже">${icon('chevronDown', 'icon-sm')}</button>
-                ${
-                  p.uid !== myUid()
-                    ? `<button class="mini-btn danger" data-remove-uid="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''} aria-label="Удалить ${escapeHtml(p.name)}">${icon('close', 'icon-sm')}</button>`
-                    : '<span class="mini-btn-spacer" aria-hidden="true"></span>'
-                }
-              </div>
-            `
-                : `<span class="roster-stack-hint tabular">${p.chips}</span>`
-            }
-          </div>
-        `
-          )
-          .join('')}
-
-        ${
-          !canStart
-            ? `<div class="roster-empty">${host ? 'Нужен ещё минимум один игрок за столом' : 'Ожидаем остальных игроков…'}</div>`
-            : ''
-        }
-
-        ${
-          isLocalMode()
-            ? `
-          <div class="add-local-row">
-            <input
-              id="input-local-player"
-              class="input input-sm"
-              type="text"
-              maxlength="20"
-              placeholder="Имя друга"
-              value="${escapeHtml(ui.localAddName)}"
-            />
-            <button id="btn-add-local-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>
-              ${icon('plus', 'icon-sm')}
-              <span>Добавить</span>
-            </button>
-          </div>
-        `
-            : host
-              ? `
-          <details class="add-manual-disclosure">
-            <summary>
-              <span>+ Добавить игрока без телефона</span>
-              ${icon('chevronDown', 'disclosure-chevron icon-sm')}
-            </summary>
-            <div class="add-local-row">
-              <input
-                id="input-manual-player"
-                class="input input-sm"
-                type="text"
-                maxlength="20"
-                placeholder="Имя игрока"
-                value="${escapeHtml(ui.manualAddName)}"
-              />
-              <button id="btn-add-manual-player" class="btn btn-sm btn-secondary" ${ui.busy ? 'disabled' : ''}>
-                ${icon('plus', 'icon-sm')}
-                <span>Добавить</span>
-              </button>
-            </div>
+  const addPlayerHtml = isLocal && players.length < 10
+    ? `
+      <form id="form-local-add" class="inline-add-row">
+        <input id="input-local-player" class="input-sm" type="text" maxlength="20" placeholder="${escapeHtml(t('lobby.add_local_placeholder'))}" value="${escapeHtml(ui.localAddName)}" />
+        <button type="submit" class="btn btn-secondary btn-sm" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('lobby.add_btn'))}</button>
+      </form>
+    `
+    : (host && !isLocal && players.length < 10
+        ? `
+          <details class="add-manual-disclosure" id="manual-add-details" ${ui.manualAddOpen ? 'open' : ''}>
+            <summary>${escapeHtml(t('lobby.add_manual_summary'))}</summary>
+            <form id="form-manual-add" class="inline-add-row">
+              <input id="input-manual-player" class="input-sm" type="text" maxlength="20" placeholder="${escapeHtml(t('lobby.add_manual_placeholder'))}" value="${escapeHtml(ui.manualAddName)}" />
+              <button type="submit" class="btn btn-secondary btn-sm" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('lobby.add_btn'))}</button>
+            </form>
           </details>
         `
-              : ''
-        }
-      </div>
-    </section>
+        : '');
 
-    <footer class="action-dock">
-      ${
-        host
-          ? `
-        <button id="btn-start-game" class="btn btn-primary btn-full" ${!canStart || ui.busy ? 'disabled' : ''}>
-          ${canStart ? 'Начать раздачу' : 'Нужно минимум 2 игрока'}
-        </button>
-      `
-          : `
-        <div class="waiting-bar">
-          <span class="waiting-text">Ждём, пока ведущий начнёт раздачу…</span>
-        </div>
-      `
-      }
-    </footer>
-  `;
+  const footerHtml = host
+    ? `<button type="button" class="btn btn-primary btn-block" id="btn-start-hand" ${players.length < 2 || ui.busy ? 'disabled' : ''}>
+        ${escapeHtml(players.length < 2 ? t('lobby.need_two') : t('lobby.start_btn'))}
+      </button>`
+    : `<div class="status-strip">${escapeHtml(t('lobby.wait_host'))}</div>`;
 
-  bindTopbarEvents();
-  document.getElementById('btn-copy-link')?.addEventListener('click', handleCopyInvite);
-  document.getElementById('btn-show-qr')?.addEventListener('click', () => {
-    ui.activeModal = 'qr';
-    renderModal();
-  });
-  document.getElementById('input-local-player')?.addEventListener('input', (e) => {
-    ui.localAddName = e.target.value;
-  });
-  document.getElementById('input-local-player')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      handleAddLocalPlayer();
-    }
-  });
-  document.getElementById('btn-add-local-player')?.addEventListener('click', () => handleAddLocalPlayer());
-  document.getElementById('input-manual-player')?.addEventListener('input', (e) => {
-    ui.manualAddName = e.target.value;
-  });
-  document.getElementById('input-manual-player')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      handleAddManualOnlinePlayer();
-    }
-  });
-  document.getElementById('btn-add-manual-player')?.addEventListener('click', handleAddManualOnlinePlayer);
-  document.getElementById('btn-start-game')?.addEventListener('click', () => {
-    dispatchCmd('start_hand');
-  });
-
-  document.querySelectorAll('[data-move-up]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-move-up'), direction: -1 });
-    });
-  });
-  document.querySelectorAll('[data-move-down]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-move-down'), direction: 1 });
-    });
-  });
-  document.querySelectorAll('[data-remove-uid]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('remove_player', { targetUid: btn.getAttribute('data-remove-uid') });
-    });
-  });
-}
-
-function renderStreetRail(state) {
-  if (state.phase === 'showdown') {
-    return `<div class="phase-label-row">Вскрытие карт</div>`;
-  }
-  if (state.phase === 'hand_over') {
-    return `<div class="phase-label-row hand-over">Раздача завершена</div>`;
-  }
-  const activeIdx = STREETS.indexOf(state.street);
   return `
-    <div class="street-rail" aria-label="Этап торговли">
-      ${STREETS.map((streetKey, idx) => {
-        const cls = idx < activeIdx ? 'is-done' : idx === activeIdx ? 'is-active' : '';
-        return `<span class="street-step ${cls}">${STREET_LABELS[streetKey]}</span>`;
-      }).join('')}
+    ${renderTopbar()}
+    ${renderLocalStrip()}
+    <div class="lobby-view">
+      ${inviteHtml}
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title">${escapeHtml(t('lobby.players_title', { count: players.length }))}</h2>
+        </div>
+        ${host ? `<p class="section-hint">${escapeHtml(t('lobby.dealer_hint'))}</p>` : ''}
+        <div class="roster-list">${rowsHtml}</div>
+        ${addPlayerHtml}
+      </section>
+      ${footerHtml}
     </div>
   `;
 }
 
-function renderStatusText(state, isMyTurn, opts) {
-  if (isMyTurn) {
-    if (opts.canCheck) {
-      return `Твой ход <span class="status-strip-hint">· можно чек</span>`;
-    }
-    if (opts.canCall) {
-      return `Твой ход <span class="status-strip-hint tabular">· колл ${opts.callAmount}</span>`;
-    }
-    return 'Твой ход';
+function bindLobbyEvents() {
+  const copyBtn = document.getElementById('btn-copy-link');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', ui.room.code);
+      copyText(url.toString(), t('lobby.link_copied'));
+    });
   }
-  if (state.phase === 'betting') {
-    const turnPlayer = state.players.find((p) => p.uid === state.turnUid);
-    return escapeHtml(turnPlayer ? `Ход: ${turnPlayer.name}` : state.banner || '');
+
+  const qrBtn = document.getElementById('btn-open-qr');
+  if (qrBtn) {
+    qrBtn.addEventListener('click', () => {
+      ui.activeModal = { type: 'qr' };
+      renderModal();
+    });
   }
-  return escapeHtml(state.banner || '');
+
+  appEl.querySelectorAll('[data-edit-uid]').forEach((btn) => {
+    btn.addEventListener('click', () => openRenameModal(btn.getAttribute('data-edit-uid')));
+  });
+
+  appEl.querySelectorAll('[data-move-uid]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetUid = btn.getAttribute('data-move-uid');
+      const direction = Number(btn.getAttribute('data-move-dir'));
+      runLocked(() => dispatchCmd('move_seat', { targetUid, direction }, ui.room.hostUid));
+    });
+  });
+
+  appEl.querySelectorAll('[data-kick-uid]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetUid = btn.getAttribute('data-kick-uid');
+      const targetName = btn.getAttribute('data-kick-name');
+      ui.activeModal = { type: 'confirm', action: 'kick', targetUid, targetName };
+      renderModal();
+    });
+  });
+
+  const localInput = document.getElementById('input-local-player');
+  if (localInput) {
+    localInput.addEventListener('input', (e) => {
+      ui.localAddName = e.target.value;
+    });
+  }
+
+  const localForm = document.getElementById('form-local-add');
+  if (localForm) {
+    localForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      let name = ui.localAddName.trim();
+      if (!name) {
+        const used = new Set(ui.room.state.players.map((p) => p.name.toLowerCase()));
+        name = getSampleNames().find((n) => !used.has(n.toLowerCase())) || '';
+      }
+      if (!name) return;
+      const ok = await runLocked(() => dispatchCmd('host_add_player', { name }, ui.room.hostUid));
+      if (ok) {
+        ui.localAddName = '';
+        render();
+      }
+    });
+  }
+
+  const manualDetails = document.getElementById('manual-add-details');
+  if (manualDetails) {
+    manualDetails.addEventListener('toggle', () => {
+      ui.manualAddOpen = manualDetails.open;
+    });
+  }
+
+  const manualInput = document.getElementById('input-manual-player');
+  if (manualInput) {
+    manualInput.addEventListener('input', (e) => {
+      ui.manualAddName = e.target.value;
+    });
+  }
+
+  const manualForm = document.getElementById('form-manual-add');
+  if (manualForm) {
+    manualForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = ui.manualAddName.trim();
+      if (!name) return;
+      const ok = await runLocked(() => dispatchCmd('host_add_player', { name }, ui.room.hostUid));
+      if (ok) {
+        ui.manualAddName = '';
+        render();
+      }
+    });
+  }
+
+  const startBtn = document.getElementById('btn-start-hand');
+  if (startBtn) {
+    startBtn.addEventListener('click', () => {
+      runLocked(() => dispatchCmd('start_hand', {}, ui.room.hostUid));
+    });
+  }
+}
+
+// ==================== TABLE VIEW & BOARD CARDS ====================
+
+function renderStreetRail(state) {
+  const activeStreet = state.phase === 'showdown' ? 'showdown' : state.street;
+  const activeIdx = activeStreet === 'showdown' ? STREETS.length : STREETS.indexOf(activeStreet);
+  const steps = STREETS.map((st, idx) => {
+    const cls = idx < activeIdx ? 'done' : (idx === activeIdx ? 'active' : '');
+    return `<span class="street-step ${cls}">${escapeHtml(t(`street.${st}`))}</span>`;
+  });
+  if (state.phase === 'showdown') {
+    steps.push(`<span class="street-step active">${escapeHtml(t('street.showdown'))}</span>`);
+  }
+  return `<div class="street-rail">${steps.join('')}</div>`;
+}
+
+function renderBoardCardsStrip(state) {
+  const revealed = Number(state.boardCardsRevealed) || 0;
+  const isDeal = state.phase === 'deal';
+
+  const slotClass = (cardNum) => {
+    if (cardNum <= revealed) return 'open';
+    if (isDeal) {
+      if (state.street === 'flop' && cardNum <= 3) return 'opening';
+      if (state.street === 'turn' && cardNum === 4) return 'opening';
+      if (state.street === 'river' && cardNum === 5) return 'opening';
+    }
+    return '';
+  };
+
+  const card = (num) => {
+    const cls = slotClass(num);
+    const label = cls === 'open' ? '✓' : (cls === 'opening' ? '↑' : num);
+    return `<div class="board-card ${cls}">${label}</div>`;
+  };
+
+  return `
+    <div class="board-cards-strip" aria-label="${escapeHtml(t('deal.cards_label', { revealed }))}">
+      <div class="board-group">${card(1)}${card(2)}${card(3)}</div>
+      <div class="board-group">${card(4)}</div>
+      <div class="board-group">${card(5)}</div>
+    </div>
+  `;
+}
+
+function renderDealCuePill(state) {
+  const dealerName = state.dealerIndex >= 0 ? state.players[state.dealerIndex]?.name : '';
+  let cls = '';
+  let text = '';
+
+  if (state.phase === 'deal') {
+    cls = state.isAllInRunout ? 'is-allin' : 'is-deal';
+    if (state.isAllInRunout) {
+      text = state.street === 'flop'
+        ? t('deal.allin_flop')
+        : state.street === 'turn'
+          ? t('deal.allin_turn')
+          : t('deal.allin_river');
+    } else {
+      text = state.street === 'flop'
+        ? t('deal.flop_cue')
+        : state.street === 'turn'
+          ? t('deal.turn_cue')
+          : t('deal.river_cue');
+    }
+  } else if (state.phase === 'showdown') {
+    cls = 'is-showdown';
+    text = t('deal.showdown_cue');
+  } else if (state.phase === 'hand_over') {
+    text = t('deal.hand_over_cue');
+  } else if (state.street === 'preflop') {
+    text = dealerName ? t('deal.preflop_cue', { dealer: dealerName }) : t('deal.preflop_cue_short');
+  } else {
+    text = t('deal.cards_label', { revealed: state.boardCardsRevealed || 0 });
+  }
+
+  return `<div class="deal-cue-pill ${cls}">${ICONS.cards} <span>${escapeHtml(text)}</span></div>`;
 }
 
 function renderTable() {
-  const state = ui.room.state;
+  const room = ui.room;
+  const state = room.state;
+  const uid = myUid();
+  const dealerUid = state.dealerIndex >= 0 ? state.players[state.dealerIndex]?.uid : null;
+
+  const sidePotChips = state.phase === 'showdown' && state.pots.length > 1
+    ? `<div class="side-pot-chips">${state.pots.map((pot, i) => `<span class="side-pot-chip">${escapeHtml(formatPotLabel(pot))} · ${pot.amount}</span>`).join('')}</div>`
+    : '';
+
+  const myPen = uid && state.pendingPenalties ? state.pendingPenalties[uid] : null;
+  const penaltyBannerHtml = myPen
+    ? `
+      <div class="penalty-banner">
+        <span class="penalty-banner-title">${escapeHtml(
+          myPen.type === 'portion'
+            ? t('penalty.banner_portion', { chips: myPen.rebuyAmount || STARTING_CHIPS })
+            : t('penalty.banner_sip')
+        )}</span>
+        <button type="button" class="btn btn-warn-soft btn-sm" id="btn-open-my-penalty">${escapeHtml(t('penalty.banner_btn'))}</button>
+      </div>
+    `
+    : '';
+
+  const seatRowsHtml = state.players.map((p) => {
+    const isSelf = p.uid === uid;
+    const isTurn = state.phase === 'betting' && state.turnUid === p.uid;
+    const isDealer = p.uid === dealerUid;
+    const isSB = p.uid === state.sbUid;
+    const isBB = p.uid === state.bbUid;
+    const isManual = p.uid.startsWith('manual_');
+
+    const posBadges = [];
+    if (isDealer) posBadges.push(`<span class="pos-badge dealer">D</span>`);
+    if (isSB) posBadges.push(`<span class="pos-badge">SB</span>`);
+    if (isBB) posBadges.push(`<span class="pos-badge">BB</span>`);
+
+    const tags = [];
+    if (isSelf && ui.backendMode !== 'local') tags.push(`<span class="badge-sm badge-you">${escapeHtml(t('common.you'))}</span>`);
+    if (isManual && ui.backendMode !== 'local') tags.push(`<span class="badge-sm badge-manual">${escapeHtml(t('common.no_phone'))}</span>`);
+    if (!p.inHand) tags.push(`<span class="badge-sm badge-fold">${escapeHtml(t('table.status_out'))}</span>`);
+    else if (p.folded) tags.push(`<span class="badge-sm badge-fold">${escapeHtml(t('table.status_folded'))}</span>`);
+    else if (p.allIn) tags.push(`<span class="badge-sm badge-allin">${escapeHtml(t('table.status_allin'))}</span>`);
+    else if (state.phase === 'betting' && p.actedThisRound && p.roundBet === 0 && state.currentBet === 0) {
+      tags.push(`<span class="badge-sm badge-check">${escapeHtml(t('table.status_check'))}</span>`);
+    }
+    if (p.chips === 0 && !p.inHand) tags.push(`<span class="badge-sm badge-warn">${escapeHtml(t('table.status_bust'))}</span>`);
+
+    const rowCls = [
+      'seat-row',
+      isSelf ? 'is-self' : '',
+      isTurn ? 'is-turn' : '',
+      p.folded || !p.inHand ? 'is-folded' : ''
+    ].filter(Boolean).join(' ');
+
+    return `
+      <div class="${rowCls}">
+        <div class="seat-info">
+          <div class="seat-name-line">
+            ${posBadges.join('')}
+            <span class="seat-name">${escapeHtml(p.name)}</span>
+          </div>
+          ${tags.length ? `<div class="seat-tags">${tags.join('')}</div>` : ''}
+        </div>
+        <div class="seat-bet ${p.roundBet > 0 ? 'has-bet' : ''}">${p.roundBet > 0 ? p.roundBet : '—'}</div>
+        <div class="seat-stack ${p.chips === 0 ? 'is-zero' : ''}">${p.chips}</div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    ${renderTopbar()}
+    ${renderLocalStrip()}
+    <div class="table-view">
+      <section class="table-stage">
+        ${renderStreetRail(state)}
+        ${renderBoardCardsStrip(state)}
+        ${renderDealCuePill(state)}
+        <div class="pot-readout">
+          <span class="pot-label">${escapeHtml(t('table.pot'))}</span>
+          <span class="pot-value">${state.potTotal}</span>
+        </div>
+        ${sidePotChips}
+      </section>
+
+      ${penaltyBannerHtml}
+
+      <section class="seats-ledger">
+        <div class="ledger-head">
+          <span>${escapeHtml(t('common.player'))}</span>
+          <span class="num">${escapeHtml(t('table.bet_col'))}</span>
+          <span class="num">${escapeHtml(t('table.stack_col'))}</span>
+        </div>
+        ${seatRowsHtml}
+      </section>
+    </div>
+
+    <div class="action-dock">${renderActionDock(state)}</div>
+  `;
+}
+
+function computeRaisePresets(actor, opts) {
+  const min = opts.minRaiseTo;
+  const max = opts.maxRaiseTo;
+  const raw = [
+    min,
+    Math.min(max, Math.max(min, min + BIG_BLIND)),
+    Math.min(max, Math.max(min, Math.round((min + max) / 2))),
+    max
+  ];
+  const unique = [];
+  for (const val of raw) {
+    if (!unique.includes(val)) unique.push(val);
+  }
+  return unique.map((val) => {
+    const label = val === max
+      ? t('act.raise_allin', { n: val })
+      : (val === min ? t('act.raise_min', { n: val }) : String(val));
+    return { val, label };
+  });
+}
+
+function renderActionDock(state) {
   const uid = myUid();
   const host = isHost();
-  const isMyTurn = state.phase === 'betting' && state.turnUid === uid;
-  const actingAsProxy = Boolean(host && !isMyTurn && state.phase === 'betting' && ui.hostProxyOpen && state.turnUid);
-  const effectiveActorUid = actingAsProxy ? state.turnUid : uid;
 
-  const myPenalty = state.pendingPenalties?.[uid] || null;
-  const allPenalties = Object.values(state.pendingPenalties || {});
+  // 1. DEAL GATE (Confirm physical cards opened!)
+  if (state.phase === 'deal') {
+    if (!host) {
+      return `<div class="waiting-bar"><span>${escapeHtml(t('deal.wait_host'))}</span></div>`;
+    }
+    const mainLabel = state.street === 'flop'
+      ? t('deal.btn_flop')
+      : state.street === 'turn'
+        ? t('deal.btn_turn')
+        : t('deal.btn_river');
 
-  const opts = getAvailableActions(state, effectiveActorUid);
-  if (opts.canRaise) {
+    const skipBtn = state.isAllInRunout && state.street !== 'river'
+      ? `<button type="button" class="btn btn-secondary btn-block" id="btn-confirm-deal-all" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('deal.btn_all_showdown'))}</button>`
+      : '';
+
+    return `
+      <div class="deal-dock-bar">
+        <button type="button" class="btn btn-primary btn-block" id="btn-confirm-deal" ${ui.busy ? 'disabled' : ''}>
+          ${ICONS.cards} ${escapeHtml(mainLabel)}
+        </button>
+        ${skipBtn}
+      </div>
+    `;
+  }
+
+  // 2. SHOWDOWN
+  if (state.phase === 'showdown') {
+    if (!host) {
+      const potInfo = state.pots.map((pot) => {
+        const names = pot.eligibleUids.map((id) => state.players.find((p) => p.uid === id)?.name || '?').join(', ');
+        return `<div class="showdown-pot-card">
+          <div class="showdown-pot-head"><span>${escapeHtml(formatPotLabel(pot))}</span><span class="mono">${pot.amount}</span></div>
+          <div class="showdown-eligible-line">${escapeHtml(t('showdown.eligible'))} ${escapeHtml(names)}</div>
+        </div>`;
+      }).join('');
+      return `
+        <div class="status-strip">${escapeHtml(t('showdown.wait_host'))}</div>
+        <div class="showdown-panel">${potInfo}</div>
+      `;
+    }
+
+    const potsHtml = state.pots.map((pot) => {
+      const selected = ui.potWinners[pot.id] || [];
+      const pills = pot.eligibleUids.map((pUid) => {
+        const p = state.players.find((pl) => pl.uid === pUid);
+        const isSel = selected.includes(pUid);
+        return `<button type="button" class="winner-pill ${isSel ? 'selected' : ''}" data-pot-id="${escapeHtml(pot.id)}" data-winner-uid="${escapeHtml(pUid)}">${escapeHtml(p?.name || '?')}</button>`;
+      }).join('');
+      return `
+        <div class="showdown-pot-card">
+          <div class="showdown-pot-head">
+            <span>${escapeHtml(formatPotLabel(pot))}</span>
+            <span class="mono">${pot.amount}</span>
+          </div>
+          <div class="winner-pills">${pills}</div>
+        </div>
+      `;
+    }).join('');
+
+    const allSelected = state.pots.every((pot) => (ui.potWinners[pot.id] || []).length > 0);
+    let confirmLabel = t('showdown.confirm_multi', { count: state.pots.length });
+    if (state.pots.length === 1 && allSelected) {
+      const pot = state.pots[0];
+      const names = (ui.potWinners[pot.id] || [])
+        .map((id) => state.players.find((p) => p.uid === id)?.name || '?')
+        .join(', ');
+      confirmLabel = t('showdown.confirm_single', { amount: pot.amount, names });
+    }
+
+    return `
+      <div class="showdown-head">
+        <div class="dock-self-bar">
+          <span>${escapeHtml(t('showdown.title'))}</span>
+          <span class="muted">${escapeHtml(t('showdown.split_hint'))}</span>
+        </div>
+      </div>
+      <div class="showdown-panel">${potsHtml}</div>
+      <button type="button" class="btn btn-emerald btn-block" id="btn-confirm-showdown" ${!allSelected || ui.busy ? 'disabled' : ''}>
+        ${escapeHtml(confirmLabel)}
+      </button>
+    `;
+  }
+
+  // 3. HAND OVER
+  if (state.phase === 'hand_over') {
+    const res = state.lastHandResult;
+    let resultHtml = '';
+    if (res && Array.isArray(res.awards) && res.awards.length > 0) {
+      const awardsLines = res.awards.map((a) => {
+        const label = formatPotLabel(a);
+        const detail = a.payouts
+          ? a.winnerUids.map((id, i) => `${a.winnerNames[i] || '?'} +${a.payouts[id] ?? ''}`).join(', ')
+          : `${(a.winnerNames || []).join(', ')} (+${a.amount})`;
+        return `<div class="result-award">${escapeHtml(label)}: ${escapeHtml(detail)}</div>`;
+      }).join('');
+      const uncalledLine = Array.isArray(res.uncalledReturns) && res.uncalledReturns.length > 0
+        ? `<div class="result-sub">${escapeHtml(t('showdown.uncalled', {
+            items: res.uncalledReturns.map((r) => `${r.name || state.players.find((p) => p.uid === r.uid)?.name || '?'} +${r.amount}`).join(', ')
+          }))}</div>`
+        : '';
+      resultHtml = `
+        <div class="result-strip">
+          <div class="result-title">${escapeHtml(t('showdown.result_title', { n: res.handNumber }))}</div>
+          ${awardsLines}
+          ${uncalledLine}
+        </div>
+      `;
+    }
+
+    const blocking = Object.values(state.pendingPenalties || {}).filter((pen) => pen && pen.rebuyAmount > 0);
+    const blockingNames = blocking.map((pen) => state.players.find((p) => p.uid === pen.uid)?.name || '?').join(', ');
+    const blockingHtml = blocking.length > 0
+      ? `<div class="blocking-rebuys">${escapeHtml(t('showdown.blocking', { chips: STARTING_CHIPS, names: blockingNames }))}</div>`
+      : '';
+
+    if (host) {
+      return `
+        ${resultHtml}
+        ${blockingHtml}
+        <button type="button" class="btn btn-primary btn-block" id="btn-next-hand" ${blocking.length > 0 || ui.busy ? 'disabled' : ''}>
+          ${escapeHtml(t('showdown.next_hand'))}
+        </button>
+      `;
+    }
+
+    return `
+      ${resultHtml}
+      ${blockingHtml}
+      <div class="waiting-bar">
+        <span>${escapeHtml(t('showdown.wait_next'))}</span>
+      </div>
+    `;
+  }
+
+  // 4. BETTING PHASE
+  const turnUid = state.turnUid;
+  const actorUid = ui.backendMode === 'local' ? turnUid : (turnUid === uid ? uid : (host && ui.hostProxyOpen ? turnUid : null));
+  const actor = state.players.find((p) => p.uid === turnUid);
+
+  if (!actorUid || !actor) {
+    const proxyBtn = host && ui.backendMode !== 'local'
+      ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-proxy">${escapeHtml(t('table.proxy_toggle'))}</button>`
+      : '';
+    return `
+      <div class="waiting-bar">
+        <span>${escapeHtml(t('table.waiting_for', { name: actor?.name || '…' }))}</span>
+        ${proxyBtn}
+      </div>
+    `;
+  }
+
+  const actingAsProxy = ui.backendMode !== 'local' && actorUid !== uid;
+  const opts = getAvailableActions(state, actorUid);
+  const toCall = Math.max(0, state.currentBet - actor.roundBet);
+
+  const proxyBanner = actingAsProxy
+    ? `<div class="proxy-banner">
+        <span>${escapeHtml(t('table.proxy_active', { name: actor.name }))}</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-proxy">${escapeHtml(t('table.proxy_close'))}</button>
+      </div>`
+    : '';
+
+  const selfBar = `
+    <div class="dock-self-bar">
+      <span>${escapeHtml(actingAsProxy ? t('table.actor_stack', { name: actor.name }) : t('table.your_stack'))}: <strong>${actor.chips}</strong></span>
+      <span>${escapeHtml(t('table.to_call'))}: <strong>${toCall}</strong></span>
+    </div>
+  `;
+
+  // Raise Drawer (only render drawer when open so primary row doesn't duplicate beneath it)
+  if (ui.raiseOpen && opts.canRaise) {
     if (ui.raiseValue < opts.minRaiseTo || ui.raiseValue > opts.maxRaiseTo) {
       ui.raiseValue = opts.minRaiseTo;
     }
-  }
-
-  appEl.innerHTML = `
-    ${renderTopbar(`Раздача #${state.handNumber}`)}
-    ${renderLocalSwitcherBar()}
-
-    <section class="table-body">
-      <div class="table-stage">
-        ${renderStreetRail(state)}
-
-        <div class="pot-display">
-          <span class="pot-label">Банк</span>
-          <span class="pot-value tabular">${state.potTotal}</span>
-          <span class="pot-meta tabular">Блайнды ${SMALL_BLIND}/${BIG_BLIND}${state.currentBet > 0 ? ` · Ставка ${state.currentBet}` : ''}</span>
-        </div>
-
-        ${
-          state.pots.length > 1
-            ? `
-          <div class="sidepots-strip">
-            ${state.pots
-              .map(
-                (pot) => `<span class="sidepot-pill tabular">${escapeHtml(pot.label)}: ${pot.amount}</span>`
-              )
-              .join('')}
-          </div>
-        `
-            : ''
-        }
-
-        <div class="status-strip ${isMyTurn ? 'my-turn' : ''}">
-          ${renderStatusText(state, isMyTurn, opts)}
-        </div>
-      </div>
-
-      ${
-        myPenalty
-          ? `
-        <div class="penalty-banner ${myPenalty.safeMode ? 'safe' : ''}">
-          <div class="penalty-banner-text">
-            <strong>${escapeHtml(myPenalty.title)}</strong>
-            <span>${myPenalty.rebuyAmount > 0 ? `Подтверди для +${myPenalty.rebuyAmount} фишек` : 'Открой карточку стола'}</span>
-          </div>
-          <button id="btn-open-my-penalty" class="btn btn-sm ${myPenalty.safeMode ? 'btn-safe' : 'btn-primary'}">Открыть</button>
-        </div>
-      `
-          : ''
-      }
-
-      <div class="seats-ledger" aria-label="Игроки за столом">
-        <div class="ledger-head">
-          <span>За столом · ${state.players.length}</span>
-          <span>Фишки</span>
-        </div>
-        ${state.players.map((p, idx) => renderPlayerRow(p, idx, state, uid)).join('')}
-      </div>
-    </section>
-
-    <footer class="action-dock">
-      ${renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveActorUid)}
-    </footer>
-  `;
-
-  bindTopbarEvents();
-  bindTableEvents(state, opts, actingAsProxy);
-}
-
-function renderPlayerRow(p, idx, state, uid) {
-  const isTurn = state.phase === 'betting' && state.turnUid === p.uid;
-  const isMe = p.uid === uid;
-  const isDealer = idx === state.dealerIndex;
-  const isSB = p.uid === state.sbUid && state.phase !== 'lobby';
-  const isBB = p.uid === state.bbUid && state.phase !== 'lobby';
-  const pen = state.pendingPenalties?.[p.uid] || null;
-  const safeReached = (p.alcoholPortions || 0) >= ALCOHOL_PORTION_LIMIT;
-  const didCheck =
-    state.phase === 'betting' && p.inHand && !p.folded && !p.allIn && p.actedThisRound && p.roundBet === 0;
-
-  const rowClasses = [
-    'seat-row',
-    isMe ? 'is-me' : '',
-    isTurn ? 'is-turn' : '',
-    p.folded && state.phase !== 'hand_over' ? 'is-folded' : '',
-    p.allIn && !p.folded && state.phase !== 'hand_over' ? 'is-allin' : ''
-  ]
-    .filter(Boolean)
-    .join(' ');
-
-  const metaParts = [];
-  if (p.roundBet > 0) {
-    const checkMark =
-      state.phase === 'betting' && p.actedThisRound ? `${icon('check', 'icon-xs')} ` : '';
-    metaParts.push(`<span class="bet-badge tabular">${checkMark}Ставка ${p.roundBet}</span>`);
-  }
-  if ((p.alcoholPortions || 0) > 0) {
-    metaParts.push(
-      safeReached
-        ? `<span class="party-stat safe">${icon('water', 'icon-sm')}<span>Вода / задания</span></span>`
-        : `<span class="party-stat tabular">${icon('glass', 'icon-sm')}<span>${p.alcoholPortions}/${ALCOHOL_PORTION_LIMIT}</span></span>`
-    );
-  }
-  if ((p.showdownLossStreak || 0) > 0) {
-    metaParts.push(
-      `<span class="party-stat tabular ${p.showdownLossStreak >= 2 ? 'warn' : ''}">${p.showdownLossStreak}/${SHOWDOWN_LOSS_SIP_THRESHOLD} вскр.</span>`
-    );
-  }
-
-  return `
-    <div class="${rowClasses}">
-      <div class="seat-marker">
-        ${
-          isDealer
-            ? '<span class="dealer-puck" title="Дилер">D</span>'
-            : `<span class="seat-index tabular">${idx + 1}</span>`
-        }
-      </div>
-
-      <div class="seat-body">
-        <div class="seat-name-row">
-          <span class="seat-name">${escapeHtml(p.name)}</span>
-          ${isMe ? '<span class="seat-me-tag">вы</span>' : ''}
-          ${p.isHost ? '<span class="seat-host-tag">вед.</span>' : ''}
-          ${isSB ? '<span class="badge badge-blind">МБ</span>' : ''}
-          ${isBB ? '<span class="badge badge-bb">ББ</span>' : ''}
-          ${didCheck ? '<span class="badge badge-check">Чек</span>' : ''}
-          ${p.allIn && !p.folded && state.phase !== 'hand_over' ? '<span class="badge badge-allin">Ва-банк</span>' : ''}
-          ${p.folded && state.phase !== 'hand_over' ? `<span class="badge badge-fold">${p.inHand ? 'Пас' : 'Ждёт'}</span>` : ''}
-          ${
-            pen
-              ? `<button class="tag-penalty ${pen.safeMode ? 'safe' : ''}" data-open-penalty="${escapeHtml(p.uid)}">${pen.rebuyAmount > 0 ? `+${pen.rebuyAmount}` : 'Глоток'}</button>`
-              : ''
-          }
-        </div>
-        ${metaParts.length > 0 ? `<div class="seat-meta-row">${metaParts.join('')}</div>` : ''}
-      </div>
-
-      <div class="seat-stack tabular ${p.chips === 0 ? 'zero' : ''}">${p.chips}</div>
-    </div>
-  `;
-}
-
-function renderActionDock(state, opts, allPenalties, actingAsProxy, effectiveActorUid) {
-  const host = isHost();
-
-  // 1. BETTING PHASE
-  if (state.phase === 'betting') {
-    const turnPlayer = state.players.find((p) => p.uid === state.turnUid);
-
-    if (!opts.isMyTurn) {
-      return `
-        <div class="waiting-bar">
-          <span class="waiting-text">Ходит ${escapeHtml(turnPlayer?.name || 'игрок')}…</span>
-          <div class="waiting-actions">
-            ${
-              host && !isLocalMode()
-                ? `<button id="btn-host-proxy-open" class="btn btn-sm btn-ghost" title="Если телефон игрока разрядился">За игрока</button>`
-                : ''
-            }
-            ${
-              host && ui.room.history.length > 0
-                ? `<button id="btn-dock-undo" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>`
-                : ''
-            }
-          </div>
-        </div>
-      `;
-    }
-
-    const actor = state.players.find((p) => p.uid === effectiveActorUid) || getMe();
-    const raiseBtnLabel = state.currentBet === 0 ? 'Ставка' : 'Повысить';
-    const presets = opts.canRaise ? buildRaisePresets(opts, actor, state.potTotal) : [];
-
-    const proxyBanner = actingAsProxy
-      ? `
-        <div class="proxy-banner">
-          <span>Ход за игрока: <strong>${escapeHtml(actor?.name || '')}</strong></span>
-          <button id="btn-host-proxy-close" type="button" class="btn btn-sm btn-ghost">Скрыть</button>
-        </div>
-      `
-      : '';
-
-    const selfBar =
-      !actingAsProxy && actor
-        ? `
-        <div class="dock-self-bar tabular">
-          <span>Твой стек: <strong>${actor.chips}</strong></span>
-          <span>${opts.canCheck ? 'Можно чек' : opts.canCall ? `До кола: <strong>${opts.callAmount}</strong>` : ''}</span>
-        </div>
-      `
-        : '';
-
-    if (ui.raiseOpen && opts.canRaise) {
-      return `
-        ${proxyBanner}
-        <div class="raise-drawer">
-          <div class="raise-top">
-            <span>${state.currentBet === 0 ? 'Размер ставки' : 'Повысить до'}</span>
-            <strong id="raise-value-label" class="tabular">${ui.raiseValue}</strong>
-          </div>
-          <div class="raise-slider-row">
-            <button id="btn-raise-minus" class="stepper-btn" type="button" aria-label="Уменьшить ставку">${icon('minus')}</button>
-            <input
-              id="input-raise-range"
-              class="raise-range"
-              type="range"
-              min="${opts.minRaiseTo}"
-              max="${opts.maxRaiseTo}"
-              step="1"
-              value="${ui.raiseValue}"
-              aria-label="Сумма ставки"
-            />
-            <button id="btn-raise-plus" class="stepper-btn" type="button" aria-label="Увеличить ставку">${icon('plus')}</button>
-          </div>
-          <div class="raise-presets">
-            ${presets
-              .map(
-                (pr) => `
-              <button
-                type="button"
-                class="preset-btn tabular ${ui.raiseValue === pr.value ? 'active' : ''}"
-                data-preset="${pr.value}"
-              >${escapeHtml(pr.label)}${pr.label === String(pr.value) ? '' : ` · ${pr.value}`}</button>
-            `
-              )
-              .join('')}
-          </div>
-          <div class="dock-row">
-            <button id="btn-raise-cancel" type="button" class="btn btn-sm btn-ghost">Отмена</button>
-            <button id="btn-raise-confirm" type="button" class="btn btn-sm btn-primary tabular" ${ui.busy ? 'disabled' : ''}>
-              ${state.currentBet === 0 ? 'Поставить' : 'Повысить до'} ${ui.raiseValue}
-            </button>
-          </div>
-        </div>
-      `;
-    }
-
-    // Middle mutually-exclusive button: either Check OR Call (never both!)
-    const middleBtn = opts.canCheck
-      ? `<button id="btn-act-check" class="btn btn-call" ${ui.busy ? 'disabled' : ''}>Чек</button>`
-      : `<button id="btn-act-call" class="btn btn-call tabular" ${!opts.canCall || ui.busy ? 'disabled' : ''}>${
-          opts.isCallAllIn ? `Колл ${opts.callAmount} · Ва-банк` : `Колл ${opts.callAmount}`
-        }</button>`;
-
-    const allInClass = ui.allInArmed ? 'btn btn-danger btn-armed tabular' : 'btn btn-danger tabular';
-    const allInText = ui.allInArmed ? `Подтвердить · ${opts.allInAmount}` : `Ва-банк (${opts.allInAmount})`;
-
-    // Right slot: Raise when allowed, All-in when player can shove but not min-raise,
-    // or omitted when Call itself is already an all-in (prevents duplicate button!)
-    let rightBtn = '';
-    if (opts.canRaise) {
-      rightBtn = `<button id="btn-act-raise" class="btn btn-primary" ${ui.busy ? 'disabled' : ''}>${raiseBtnLabel}</button>`;
-    } else if (!opts.isCallAllIn && opts.canAllIn) {
-      rightBtn = `<button id="btn-act-allin" class="${allInClass}" ${ui.busy ? 'disabled' : ''}>${allInText}</button>`;
-    }
-
-    const primaryRowClass = rightBtn ? 'bet-primary-row' : 'bet-primary-row two-col';
+    const presets = computeRaisePresets(actor, opts);
+    const presetBtns = presets.map((pr) => {
+      const cls = pr.val === ui.raiseValue ? 'active' : '';
+      return `<button type="button" class="preset-btn ${cls}" data-preset-val="${pr.val}">${escapeHtml(pr.label)}</button>`;
+    }).join('');
+    const confirmRaiseText = ui.raiseValue >= opts.maxRaiseTo
+      ? t('act.raise_allin_confirm', { n: ui.raiseValue })
+      : t('act.raise_confirm', { n: ui.raiseValue });
 
     return `
       ${proxyBanner}
-      ${selfBar}
-      <div class="${primaryRowClass}">
-        <button id="btn-act-fold" class="btn btn-secondary" ${!opts.canFold || ui.busy ? 'disabled' : ''}>Пас</button>
-        ${middleBtn}
-        ${rightBtn}
-      </div>
-
-      ${
-        opts.canRaise && opts.canAllIn
-          ? `<button id="btn-act-allin" class="${
-              ui.allInArmed ? 'btn btn-danger btn-full btn-armed tabular' : 'btn btn-danger-outline btn-full tabular'
-            }" ${ui.busy ? 'disabled' : ''}>${
-              ui.allInArmed ? `Подтвердить ва-банк · ${opts.allInAmount}` : `Ва-банк · ${opts.allInAmount}`
-            }</button>`
-          : ''
-      }
-    `;
-  }
-
-  // 2. SHOWDOWN PHASE
-  if (state.phase === 'showdown') {
-    if (!host) {
-      return `
-        <div class="waiting-bar">
-          <span class="waiting-text">Вскрытие — ведущий отмечает победителя…</span>
+      <div class="raise-drawer">
+        <div class="raise-head">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-raise-cancel">${escapeHtml(t('act.close_raise'))}</button>
+          <span class="field-label">${escapeHtml(t('act.raise_title'))}</span>
+          <span class="raise-amount-readout" id="raise-readout">${ui.raiseValue}</span>
         </div>
-      `;
-    }
-
-    const allPotsSelected = state.pots.every(
-      (pot) => ui.showdownSelection[pot.id] && ui.showdownSelection[pot.id].size > 0
-    );
-
-    let confirmLabel = 'Присудить банк';
-    if (allPotsSelected && state.pots.length === 1) {
-      const pot = state.pots[0];
-      const names = Array.from(ui.showdownSelection[pot.id])
-        .map((id) => state.players.find((x) => x.uid === id)?.name || 'Игрок')
-        .join(', ');
-      confirmLabel = `Отдать ${pot.amount} → ${names}`;
-    }
-
-    return `
-      <div class="showdown-panel">
-        <p class="showdown-hint">Выберите победителя для каждого банка (несколько — при ничьей):</p>
-        ${state.pots
-          .map((pot) => {
-            const selectedSet = ui.showdownSelection[pot.id] || new Set();
-            return `
-            <div class="showdown-pot">
-              <div class="showdown-pot-head">
-                <strong>${escapeHtml(pot.label)}</strong>
-                <span class="tabular">${pot.amount}${selectedSet.size > 1 ? ' · делёж' : ''}</span>
-              </div>
-              <div class="winner-grid">
-                ${pot.eligibleUids
-                  .map((eUid) => {
-                    const pl = state.players.find((x) => x.uid === eUid);
-                    const sel = selectedSet.has(eUid);
-                    return `
-                    <button
-                      class="winner-pill ${sel ? 'selected' : ''}"
-                      data-pot-id="${escapeHtml(pot.id)}"
-                      data-winner-uid="${escapeHtml(eUid)}"
-                    >
-                      ${sel ? icon('check', 'icon-sm') : ''}<span>${escapeHtml(pl?.name || 'Игрок')}</span>
-                    </button>
-                  `;
-                  })
-                  .join('')}
-              </div>
-            </div>
-          `;
-          })
-          .join('')}
-      </div>
-      <div class="dock-row">
-        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>
-        <button id="btn-confirm-showdown" class="btn btn-primary" ${!allPotsSelected || ui.busy ? 'disabled' : ''}>
-          ${escapeHtml(confirmLabel)}
+        <div class="raise-slider-row">
+          <button type="button" class="mini-btn" id="btn-raise-minus" ${ui.raiseValue <= opts.minRaiseTo ? 'disabled' : ''}>−</button>
+          <input id="input-raise-range" class="raise-range" type="range" min="${opts.minRaiseTo}" max="${opts.maxRaiseTo}" step="1" value="${ui.raiseValue}" />
+          <button type="button" class="mini-btn" id="btn-raise-plus" ${ui.raiseValue >= opts.maxRaiseTo ? 'disabled' : ''}>+</button>
+        </div>
+        <div class="raise-presets">${presetBtns}</div>
+        <button type="button" class="btn btn-primary btn-block" id="btn-raise-confirm" ${ui.busy ? 'disabled' : ''}>
+          ${escapeHtml(confirmRaiseText)}
         </button>
       </div>
     `;
   }
 
-  // 3. HAND OVER PHASE
-  const awards = state.lastHandResult?.awards || [];
-  const blockingRebuys = allPenalties.filter((pen) => pen.rebuyAmount > 0);
+  // Primary betting row
+  const foldLabel = ui.foldArmed ? t('act.fold_confirm') : t('act.fold');
+  const foldCls = ui.foldArmed ? 'btn btn-armed' : 'btn btn-danger-soft';
+
+  let midBtn = '';
+  if (opts.canCheck) {
+    midBtn = `<button type="button" class="btn btn-emerald" id="btn-act-check" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('act.check'))}</button>`;
+  } else if (opts.canCall) {
+    if (opts.isCallAllIn) {
+      const lbl = ui.callAllInArmed ? t('act.call_allin_confirm', { n: opts.callAmount }) : t('act.call_allin', { n: opts.callAmount });
+      midBtn = `<button type="button" class="btn ${ui.callAllInArmed ? 'btn-armed' : 'btn-emerald'}" id="btn-act-call" ${ui.busy ? 'disabled' : ''}>${escapeHtml(lbl)}</button>`;
+    } else {
+      midBtn = `<button type="button" class="btn btn-emerald" id="btn-act-call" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('act.call', { n: opts.callAmount }))}</button>`;
+    }
+  }
+
+  // Hide separate Raise button if minRaiseTo === maxRaiseTo (use All-in directly!)
+  const showRaise = opts.canRaise && opts.minRaiseTo < opts.maxRaiseTo;
+  const raiseBtn = showRaise
+    ? `<button type="button" class="btn btn-primary" id="btn-act-raise" ${ui.busy ? 'disabled' : ''}>${escapeHtml(state.currentBet === 0 ? t('act.bet') : t('act.raise'))}</button>`
+    : '';
+
+  const showAllIn = opts.canAllIn && !opts.isCallAllIn;
+  const allInBtn = showAllIn
+    ? `<button type="button" class="btn ${ui.allInArmed ? 'btn-armed' : 'btn-secondary'}" id="btn-act-allin" ${ui.busy ? 'disabled' : ''}>
+        ${escapeHtml(ui.allInArmed ? t('act.allin_confirm', { n: opts.allInTotalBet }) : t('act.allin', { n: opts.allInTotalBet }))}
+      </button>`
+    : '';
+
+  const actionCount = 1 + (midBtn ? 1 : 0) + (raiseBtn ? 1 : 0);
+  const gridCls = actionCount >= 3 ? 'dock-row-3' : 'dock-row-2';
 
   return `
-    ${
-      awards.length > 0
-        ? `
-      <div class="result-strip">
-        ${awards
-          .map(
-            (a) => `
-          <div>
-            <strong>${escapeHtml(a.potLabel)}:</strong>
-            ${escapeHtml(a.winnerNames.join(', '))} <span class="mono tabular">(+${a.amount})</span>
-          </div>
-        `
-          )
-          .join('')}
-      </div>
-    `
-        : ''
-    }
-
-    ${
-      blockingRebuys.length > 0 && host
-        ? `
-      <div class="blocking-rebuys">
-        <span>Ожидают +${STARTING_CHIPS}:</span>
-        ${blockingRebuys
-          .map((pen) => {
-            const pl = state.players.find((x) => x.uid === pen.uid);
-            return `<button class="tag-penalty ${pen.safeMode ? 'safe' : ''}" data-open-penalty="${escapeHtml(pen.uid)}">${escapeHtml(pl?.name || 'Игрок')}</button>`;
-          })
-          .join('')}
-      </div>
-    `
-        : ''
-    }
-
-    ${
-      host
-        ? `
-      <div class="dock-row">
-        <button id="btn-dock-undo" class="btn btn-secondary" ${ui.room.history.length === 0 || ui.busy ? 'disabled' : ''}>${icon('undo', 'icon-sm')}<span>Отмена</span></button>
-        <button id="btn-next-hand" class="btn btn-primary" ${blockingRebuys.length > 0 || ui.busy ? 'disabled' : ''}>
-          Следующая раздача
-        </button>
-      </div>
-    `
-        : `
-      <div class="waiting-bar">
-        <span class="waiting-text">Раздача завершена · Ждём ведущего…</span>
-      </div>
-    `
-    }
+    ${proxyBanner}
+    ${selfBar}
+    <div class="${gridCls}">
+      <button type="button" class="${foldCls}" id="btn-act-fold" ${ui.busy ? 'disabled' : ''}>${escapeHtml(foldLabel)}</button>
+      ${midBtn}
+      ${raiseBtn}
+    </div>
+    ${allInBtn}
   `;
 }
 
-function bindTableEvents(state, opts, actingAsProxy) {
-  document.getElementById('btn-open-my-penalty')?.addEventListener('click', () => {
-    ui.activeModal = { type: 'penalty', targetUid: myUid() };
-    renderModal();
-  });
+function sendBetAction(action, raiseTo = null) {
+  if (isDockGuarded()) return;
+  const state = ui.room.state;
+  const actingAsProxy = ui.backendMode !== 'local' && state.turnUid !== myUid() && isHost();
+  clearArmTimers();
+  ui.raiseOpen = false;
+  if (actingAsProxy) {
+    runLocked(() => dispatchCmd('host_act_for_turn', { action, raiseTo, expectedTurnUid: state.turnUid }));
+  } else {
+    runLocked(() => dispatchCmd('bet', { action, raiseTo }, state.turnUid));
+  }
+}
 
-  document.querySelectorAll('[data-open-penalty]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const targetUid = btn.getAttribute('data-open-penalty');
-      if (targetUid === myUid() || isHost()) {
-        ui.activeModal = { type: 'penalty', targetUid };
-        renderModal();
-      } else {
-        showToast('Карточку подтверждает сам игрок или ведущий');
-      }
+function bindTableEvents() {
+  const penBtn = document.getElementById('btn-open-my-penalty');
+  if (penBtn) {
+    penBtn.addEventListener('click', () => {
+      ui.activeModal = { type: 'penalty', targetUid: myUid() };
+      renderModal();
     });
-  });
+  }
 
-  document.getElementById('btn-host-proxy-open')?.addEventListener('click', () => {
-    ui.hostProxyOpen = true;
-    render();
-  });
-  document.getElementById('btn-host-proxy-close')?.addEventListener('click', () => {
-    clearAllInArm();
-    ui.hostProxyOpen = false;
-    ui.raiseOpen = false;
-    render();
-  });
+  const dealBtn = document.getElementById('btn-confirm-deal');
+  if (dealBtn) {
+    dealBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      runLocked(() => dispatchCmd('confirm_deal', { skipToShowdown: false }, ui.room.hostUid));
+    });
+  }
 
-  // Betting actions
-  document.getElementById('btn-act-fold')?.addEventListener('click', () => handleBetAction('fold', null, actingAsProxy));
-  document.getElementById('btn-act-check')?.addEventListener('click', () => handleBetAction('check', null, actingAsProxy));
-  document.getElementById('btn-act-call')?.addEventListener('click', () => handleBetAction('call', null, actingAsProxy));
+  const dealAllBtn = document.getElementById('btn-confirm-deal-all');
+  if (dealAllBtn) {
+    dealAllBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      runLocked(() => dispatchCmd('confirm_deal', { skipToShowdown: true }, ui.room.hostUid));
+    });
+  }
 
-  // 2-tap safe Ва-банк guard prevents accidental thumb shoves
-  document.getElementById('btn-act-allin')?.addEventListener('click', () => {
-    unlockAudio();
-    if (!ui.allInArmed) {
-      ui.allInArmed = true;
-      if (ui.allInArmTimer) clearTimeout(ui.allInArmTimer);
-      ui.allInArmTimer = setTimeout(() => {
-        ui.allInArmed = false;
-        if (ui.room?.state?.phase === 'betting') render();
-      }, 3500);
+  const proxyBtn = document.getElementById('btn-toggle-proxy');
+  if (proxyBtn) {
+    proxyBtn.addEventListener('click', () => {
+      ui.hostProxyOpen = !ui.hostProxyOpen;
+      ui.raiseOpen = false;
+      clearArmTimers();
       render();
-      return;
-    }
-    handleBetAction('all_in', null, actingAsProxy);
-  });
-
-  document.getElementById('btn-act-raise')?.addEventListener('click', () => {
-    clearAllInArm();
-    ui.raiseOpen = !ui.raiseOpen;
-    if (ui.raiseOpen) {
-      ui.raiseValue = opts.minRaiseTo;
-    }
-    render();
-  });
-
-  const updateRaiseDisplay = (val) => {
-    const clamped = Math.max(opts.minRaiseTo, Math.min(opts.maxRaiseTo, Math.floor(val)));
-    ui.raiseValue = clamped;
-    const range = document.getElementById('input-raise-range');
-    const lbl = document.getElementById('raise-value-label');
-    const confirmBtn = document.getElementById('btn-raise-confirm');
-    if (range) range.value = String(clamped);
-    if (lbl) lbl.textContent = String(clamped);
-    if (confirmBtn) {
-      confirmBtn.textContent = `${state.currentBet === 0 ? 'Поставить' : 'Повысить до'} ${clamped}`;
-    }
-    document.querySelectorAll('[data-preset]').forEach((presetBtn) => {
-      const presetVal = Number(presetBtn.getAttribute('data-preset'));
-      presetBtn.classList.toggle('active', presetVal === clamped);
     });
+  }
+
+  const state = ui.room.state;
+  const actorUid = state.turnUid;
+  const opts = state.phase === 'betting' && actorUid ? getAvailableActions(state, actorUid) : null;
+
+  const foldBtn = document.getElementById('btn-act-fold');
+  if (foldBtn && opts) {
+    foldBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      if (opts.canCheck && !ui.foldArmed) {
+        armButton('foldArmed');
+        return;
+      }
+      sendBetAction('fold');
+    });
+  }
+
+  const checkBtn = document.getElementById('btn-act-check');
+  if (checkBtn) {
+    checkBtn.addEventListener('click', () => sendBetAction('check'));
+  }
+
+  const callBtn = document.getElementById('btn-act-call');
+  if (callBtn && opts) {
+    callBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      if (opts.isCallAllIn && !ui.callAllInArmed) {
+        armButton('callAllInArmed');
+        return;
+      }
+      sendBetAction('call');
+    });
+  }
+
+  const raiseBtn = document.getElementById('btn-act-raise');
+  if (raiseBtn && opts) {
+    raiseBtn.addEventListener('click', () => {
+      clearArmTimers();
+      ui.raiseOpen = true;
+      ui.raiseValue = opts.minRaiseTo;
+      render();
+    });
+  }
+
+  const allInBtn = document.getElementById('btn-act-allin');
+  if (allInBtn) {
+    allInBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      if (!ui.allInArmed) {
+        armButton('allInArmed');
+        return;
+      }
+      sendBetAction('all_in');
+    });
+  }
+
+  const raiseCancel = document.getElementById('btn-raise-cancel');
+  if (raiseCancel) {
+    raiseCancel.addEventListener('click', () => {
+      ui.raiseOpen = false;
+      render();
+    });
+  }
+
+  const raiseRange = document.getElementById('input-raise-range');
+  const raiseReadout = document.getElementById('raise-readout');
+  const raiseConfirm = document.getElementById('btn-raise-confirm');
+  const updateRaiseUi = (val) => {
+    ui.raiseValue = val;
+    if (raiseRange) raiseRange.value = String(val);
+    if (raiseReadout) raiseReadout.textContent = String(val);
+    if (raiseConfirm && opts) {
+      raiseConfirm.textContent = val >= opts.maxRaiseTo
+        ? t('act.raise_allin_confirm', { n: val })
+        : t('act.raise_confirm', { n: val });
+    }
+    appEl.querySelectorAll('[data-preset-val]').forEach((el) => {
+      el.classList.toggle('active', Number(el.getAttribute('data-preset-val')) === val);
+    });
+    const mBtn = document.getElementById('btn-raise-minus');
+    const pBtn = document.getElementById('btn-raise-plus');
+    if (mBtn && opts) mBtn.disabled = val <= opts.minRaiseTo;
+    if (pBtn && opts) pBtn.disabled = val >= opts.maxRaiseTo;
   };
 
-  document.getElementById('input-raise-range')?.addEventListener('input', (e) => {
-    updateRaiseDisplay(Number(e.target.value));
-  });
-  document.getElementById('btn-raise-minus')?.addEventListener('click', () => {
-    updateRaiseDisplay(ui.raiseValue - 1);
-  });
-  document.getElementById('btn-raise-plus')?.addEventListener('click', () => {
-    updateRaiseDisplay(ui.raiseValue + 1);
-  });
-  document.querySelectorAll('[data-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      updateRaiseDisplay(Number(btn.getAttribute('data-preset')));
+  if (raiseRange && opts) {
+    raiseRange.addEventListener('input', (e) => {
+      updateRaiseUi(Number(e.target.value));
     });
-  });
-  document.getElementById('btn-raise-cancel')?.addEventListener('click', () => {
-    ui.raiseOpen = false;
-    render();
-  });
-  document.getElementById('btn-raise-confirm')?.addEventListener('click', () => {
-    handleBetAction('raise', ui.raiseValue, actingAsProxy);
+  }
+
+  const minusBtn = document.getElementById('btn-raise-minus');
+  if (minusBtn && opts) {
+    minusBtn.addEventListener('click', () => updateRaiseUi(Math.max(opts.minRaiseTo, ui.raiseValue - 1)));
+  }
+
+  const plusBtn = document.getElementById('btn-raise-plus');
+  if (plusBtn && opts) {
+    plusBtn.addEventListener('click', () => updateRaiseUi(Math.min(opts.maxRaiseTo, ui.raiseValue + 1)));
+  }
+
+  appEl.querySelectorAll('[data-preset-val]').forEach((btn) => {
+    btn.addEventListener('click', () => updateRaiseUi(Number(btn.getAttribute('data-preset-val'))));
   });
 
-  // Showdown winner selection
-  document.querySelectorAll('[data-pot-id]').forEach((btn) => {
+  if (raiseConfirm && opts) {
+    raiseConfirm.addEventListener('click', () => {
+      if (ui.raiseValue >= opts.maxRaiseTo) {
+        sendBetAction('all_in');
+      } else {
+        sendBetAction('raise', ui.raiseValue);
+      }
+    });
+  }
+
+  // Showdown winner pills (with smart cross-pot consistency auto-sync!)
+  appEl.querySelectorAll('[data-pot-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const potId = btn.getAttribute('data-pot-id');
-      const wUid = btn.getAttribute('data-winner-uid');
-      if (!ui.showdownSelection[potId]) {
-        ui.showdownSelection[potId] = new Set();
+      const winnerUid = btn.getAttribute('data-winner-uid');
+      const cur = Array.isArray(ui.potWinners[potId]) ? ui.potWinners[potId].slice() : [];
+      const idx = cur.indexOf(winnerUid);
+      if (idx === -1) cur.push(winnerUid);
+      else cur.splice(idx, 1);
+      ui.potWinners[potId] = cur;
+
+      // Auto-sync later side pots when main/earlier pot winners are eligible for them
+      const pots = ui.room.state.pots;
+      const potIdx = pots.findIndex((p) => p.id === potId);
+      if (potIdx >= 0) {
+        for (let j = potIdx + 1; j < pots.length; j++) {
+          const pj = pots[j];
+          const overlap = cur.filter((id) => pj.eligibleUids.includes(id));
+          if (cur.length === 0 || overlap.length > 0) {
+            ui.potWinners[pj.id] = overlap;
+          }
+        }
       }
-      const set = ui.showdownSelection[potId];
-      if (set.has(wUid)) set.delete(wUid);
-      else set.add(wUid);
       render();
     });
   });
 
-  document.getElementById('btn-confirm-showdown')?.addEventListener('click', handleConfirmShowdown);
-  document.getElementById('btn-next-hand')?.addEventListener('click', () => {
-    dispatchCmd('start_hand');
-  });
-  document.getElementById('btn-dock-undo')?.addEventListener('click', () => {
-    dispatchCmd('undo', {}, 'Последний шаг отменён');
-  });
+  const confirmShowdown = document.getElementById('btn-confirm-showdown');
+  if (confirmShowdown) {
+    confirmShowdown.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      runLocked(() => dispatchCmd('resolve_showdown', { winnersByPotId: ui.potWinners }, ui.room.hostUid));
+    });
+  }
+
+  const nextHandBtn = document.getElementById('btn-next-hand');
+  if (nextHandBtn) {
+    nextHandBtn.addEventListener('click', () => {
+      if (isDockGuarded()) return;
+      runLocked(() => dispatchCmd('start_hand', {}, ui.room.hostUid));
+    });
+  }
 }
 
 // ==================== MODALS ====================
 
-function getModalKey(m) {
-  if (!m) return null;
-  if (typeof m === 'string') return m;
-  return `${m.type}:${m.targetUid}`;
-}
-
-function closeModal() {
-  if (ui.activeModal && typeof ui.activeModal === 'object' && ui.activeModal.type === 'penalty' && ui.room) {
-    const pen = ui.room.state.pendingPenalties?.[ui.activeModal.targetUid];
-    if (pen) {
-      ui.dismissedPenaltyKey = `${ui.activeModal.targetUid}_${ui.room.state.handNumber}_${pen.type}`;
-    }
-  }
-  ui.activeModal = null;
-  ui.renderedModalKey = null;
+function openRenameModal(targetUid) {
+  const player = ui.room?.state?.players?.find((p) => p.uid === targetUid);
+  if (!player) return;
+  ui.renameDraft = player.name;
+  ui.renameError = null;
+  ui.activeModal = { type: 'rename', targetUid };
   renderModal();
 }
 
+function getModalKey(modal) {
+  if (!modal) return '';
+  if (modal.type === 'rename') return `rename:${modal.targetUid}`;
+  if (modal.type === 'confirm') return `confirm:${modal.action}:${modal.targetUid || ''}`;
+  if (modal.type === 'penalty') return `penalty:${modal.targetUid}`;
+  return modal.type;
+}
+
 function renderModal() {
-  if (!ui.activeModal) {
-    modalRootEl.classList.add('hidden');
-    modalRootEl.setAttribute('aria-hidden', 'true');
-    modalRootEl.innerHTML = '';
+  const modal = ui.activeModal;
+  if (!modal || !ui.room) {
+    modalRoot.classList.add('hidden');
+    modalRoot.setAttribute('aria-hidden', 'true');
+    modalRoot.innerHTML = '';
     ui.renderedModalKey = null;
+    document.body.classList.remove('modal-open');
     return;
   }
 
-  const nextKey = getModalKey(ui.activeModal);
-  const alreadyOpenSame = nextKey === ui.renderedModalKey && modalRootEl.querySelector('.modal-sheet');
+  document.body.classList.add('modal-open');
+  modalRoot.classList.remove('hidden');
+  modalRoot.setAttribute('aria-hidden', 'false');
 
-  modalRootEl.classList.remove('hidden');
-  modalRootEl.setAttribute('aria-hidden', 'false');
-  let content = '';
+  const key = getModalKey(modal);
+  const existingSheet = modalRoot.querySelector('.modal-sheet');
+  const prevScrollTop = existingSheet && ui.renderedModalKey === key ? existingSheet.scrollTop : 0;
 
-  if (ui.activeModal === 'qr' && ui.room) {
-    const url = getInviteUrl(ui.room.code);
-    let qrSvg = '';
-    try {
-      qrSvg = renderQrSvg(url);
-    } catch {
-      qrSvg = '<p class="qr-fallback">QR-код недоступен для слишком длинной ссылки</p>';
-    }
-    content = `
-      <div class="modal-header">
-        <h2>Пригласить за стол</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
-      </div>
-      <div class="qr-frame">${qrSvg}</div>
-      <div class="qr-meta">
-        <div class="qr-code-text">${escapeHtml(ui.room.code)}</div>
-        <p class="qr-url">${escapeHtml(url)}</p>
-      </div>
-      <button id="btn-modal-copy" class="btn btn-primary btn-full">
-        ${icon('copy', 'icon-sm')}
-        <span>Скопировать ссылку</span>
-      </button>
-    `;
-  } else if (ui.activeModal === 'log' && ui.room) {
-    const logs = ui.room.state.log || [];
-    content = `
-      <div class="modal-header">
-        <h2>История стола</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
-      </div>
-      ${
-        logs.length > 0
-          ? `<ul class="log-timeline">${logs.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`
-          : '<div class="log-empty">Пока нет событий</div>'
-      }
-    `;
-  } else if (ui.activeModal === 'settings' && ui.room) {
-    const host = isHost();
-    const otherPlayers = ui.room.state.players.filter((p) => p.uid !== myUid());
-    const canReorder = host && (ui.room.state.phase === 'lobby' || ui.room.state.phase === 'hand_over');
-    const canTransferHost = host && otherPlayers.length > 0 && ui.backend?.mode !== 'p2p';
-
-    content = `
-      <div class="modal-header">
-        <h2>Настройки стола</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
-      </div>
-
-      ${
-        ui.backend?.mode === 'p2p'
-          ? `
-        <div class="p2p-status-block">
-          <div id="p2p-status-box" class="p2p-status-box">${getP2pStatusHtml()}</div>
-          <button id="btn-reconnect-now" type="button" class="btn btn-sm btn-secondary">
-            ${icon('refresh', 'icon-sm')}
-            <span>Переподключиться</span>
-          </button>
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        canTransferHost
-          ? `
-        <div class="settings-section">
-          <h3>Передать права ведущего</h3>
-          ${otherPlayers
-            .map(
-              (p) => `
-            <div class="settings-row">
-              <strong>${escapeHtml(p.name)}</strong>
-              <button class="btn btn-sm btn-secondary" data-transfer-host="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''}>Назначить</button>
-            </div>
-          `
-            )
-            .join('')}
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        canReorder
-          ? `
-        <div class="settings-section">
-          <h3>Рассадка между раздачами</h3>
-          ${ui.room.state.players
-            .map(
-              (p, idx) => `
-            <div class="settings-row">
-              <span><span class="mono">${idx + 1}.</span> ${escapeHtml(p.name)}</span>
-              <div class="seat-controls">
-                <button class="mini-btn" data-set-up="${escapeHtml(p.uid)}" ${idx === 0 || ui.busy ? 'disabled' : ''} aria-label="Поднять ${escapeHtml(p.name)} выше">${icon('chevronUp', 'icon-sm')}</button>
-                <button class="mini-btn" data-set-down="${escapeHtml(p.uid)}" ${idx === ui.room.state.players.length - 1 || ui.busy ? 'disabled' : ''} aria-label="Опустить ${escapeHtml(p.name)} ниже">${icon('chevronDown', 'icon-sm')}</button>
-                ${
-                  p.uid !== myUid()
-                    ? `<button class="mini-btn danger" data-set-remove="${escapeHtml(p.uid)}" ${ui.busy ? 'disabled' : ''} aria-label="Удалить ${escapeHtml(p.name)}">${icon('close', 'icon-sm')}</button>`
-                    : '<span class="mini-btn-spacer" aria-hidden="true"></span>'
-                }
-              </div>
-            </div>
-          `
-            )
-            .join('')}
-        </div>
-      `
-          : ''
-      }
-
-      <div class="settings-section">
-        <h3>Счётчики вечера</h3>
-        ${ui.room.state.players
-          .map(
-            (p) => `
-          <div class="settings-row">
-            <span>${escapeHtml(p.name)}</span>
-            <div class="evening-metrics tabular">
-              <span class="evening-metric"><span class="evening-metric-label">Порции</span> ${p.alcoholPortions || 0}/${ALCOHOL_PORTION_LIMIT}</span>
-              <span class="evening-metric"><span class="evening-metric-label">Глотки</span> ${p.sipsCount || 0}</span>
-              <span class="evening-metric"><span class="evening-metric-label">Вода/зад.</span> ${(p.waterCount || 0) + (p.daresCount || 0)}</span>
-            </div>
-          </div>
-        `
-          )
-          .join('')}
-      </div>
-
-      <div class="settings-actions">
-        ${
-          host && ui.backend?.mode === 'p2p'
-            ? `
-          <button id="btn-close-room-host" class="btn btn-danger btn-full">Закрыть стол для всех</button>
-          <button id="btn-leave-room" class="btn btn-ghost btn-full">Свернуть на главную (стол сохранится)</button>
-        `
-            : '<button id="btn-leave-room" class="btn btn-danger-outline btn-full">Выйти из комнаты</button>'
+  // Preserve rename input focus while typing across background P2P updates
+  if (ui.renderedModalKey === key && modal.type === 'rename' && existingSheet) {
+    const form = existingSheet.querySelector('#form-rename');
+    if (form) {
+      let errEl = form.querySelector('.form-error');
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (ui.renameError) {
+        if (!errEl) {
+          errEl = document.createElement('div');
+          errEl.className = 'form-error';
+          errEl.setAttribute('role', 'alert');
+          form.insertBefore(errEl, submitBtn || null);
         }
-      </div>
-    `;
-  } else if (typeof ui.activeModal === 'object' && ui.activeModal.type === 'penalty' && ui.room) {
-    const targetUid = ui.activeModal.targetUid;
-    const pen = ui.room.state.pendingPenalties?.[targetUid];
-    const pl = ui.room.state.players.find((x) => x.uid === targetUid);
-    if (!pen || !pl) {
-      ui.activeModal = null;
-      ui.renderedModalKey = null;
-      renderModal();
+        errEl.textContent = ui.renameError;
+      } else if (errEl) {
+        errEl.remove();
+      }
+      if (submitBtn) submitBtn.disabled = Boolean(ui.busy);
       return;
     }
-
-    const actingForOther = targetUid !== myUid();
-    const filledCount = Math.min(ALCOHOL_PORTION_LIMIT, pl.alcoholPortions || 0);
-
-    content = `
-      <div class="modal-header">
-        <h2>${escapeHtml(pl.name)}</h2>
-        <button id="modal-close" class="modal-close" aria-label="Закрыть">${icon('close')}</button>
-      </div>
-
-      <span class="penalty-chip ${pen.safeMode ? 'safe' : ''}">
-        ${
-          pen.safeMode
-            ? `Лимит ${ALCOHOL_PORTION_LIMIT}/${ALCOHOL_PORTION_LIMIT} · Без алкоголя`
-            : pen.type === 'portion'
-              ? `Порция · затем +${pen.rebuyAmount} фишек`
-              : `${SHOWDOWN_LOSS_SIP_THRESHOLD} поражения на вскрытии · Глоток`
-        }
-      </span>
-
-      <div class="penalty-copy">
-        <h3 class="penalty-title">${escapeHtml(pen.title)}</h3>
-        <p class="penalty-subtitle">${escapeHtml(pen.subtitle)}</p>
-        ${actingForOther ? '<p class="penalty-host-note">Вы подтверждаете карточку как ведущий.</p>' : ''}
-      </div>
-
-      <div class="portion-meter">
-        <div class="portion-meter-head">
-          <span>Счётчик порций (глотки не в счёт)</span>
-          <span class="mono tabular">${filledCount} / ${ALCOHOL_PORTION_LIMIT}</span>
-        </div>
-        <div class="portion-bars">
-          ${[0, 1, 2, 3]
-            .map(
-              (i) =>
-                `<div class="portion-bar ${i < filledCount ? (pen.safeMode ? 'safe' : 'filled') : ''}"></div>`
-            )
-            .join('')}
-        </div>
-      </div>
-
-      ${
-        pen.safeMode
-          ? `
-        <div class="dare-card">
-          <span class="dare-card-label">Задание на выбор</span>
-          <p class="dare-text">${escapeHtml(pen.dare || '')}</p>
-          <button id="btn-reroll-dare" class="btn btn-sm btn-ghost" ${ui.busy ? 'disabled' : ''}>
-            ${icon('refresh', 'icon-sm')}
-            <span>Другое задание</span>
-          </button>
-        </div>
-
-        <div class="penalty-actions">
-          <button class="btn btn-safe btn-full" data-pen-choice="water" ${ui.busy ? 'disabled' : ''}>
-            ${icon('water', 'icon-sm')}
-            <span>Выпил(а) воды${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}</span>
-          </button>
-          <button class="btn btn-primary btn-full" data-pen-choice="dare" ${ui.busy ? 'disabled' : ''}>
-            Выполнил(а) задание${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
-          </button>
-          <button class="btn btn-ghost btn-full" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>
-            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
-          </button>
-        </div>
-      `
-          : `
-        <div class="penalty-actions">
-          <button class="btn btn-primary btn-full" data-pen-choice="alcohol" ${ui.busy ? 'disabled' : ''}>
-            ${pen.type === 'portion' ? `Выпил(а) порцию (+${pen.rebuyAmount})` : 'Сделал(а) глоток'}
-          </button>
-          <button class="btn btn-call btn-full" data-pen-choice="non_alc" ${ui.busy ? 'disabled' : ''}>
-            Безалкогольный вариант${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
-          </button>
-          <button class="btn btn-ghost btn-full" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>
-            Пропустить${pen.rebuyAmount > 0 ? ` (+${pen.rebuyAmount})` : ''}
-          </button>
-        </div>
-      `
-      }
-    `;
   }
 
-  // Update existing sheet body in-place when same modal stays open (prevents animation bounce!)
-  if (alreadyOpenSame) {
-    alreadyOpenSame.innerHTML = `<div class="sheet-handle" aria-hidden="true"></div>${content}`;
+  const bodyHtml = buildModalContent(modal);
+  if (!bodyHtml) {
+    ui.activeModal = null;
+    renderModal();
+    return;
+  }
+
+  if (existingSheet && ui.renderedModalKey === key) {
+    existingSheet.innerHTML = `<div class="sheet-handle"></div>${bodyHtml}`;
+    existingSheet.scrollTop = prevScrollTop;
   } else {
-    modalRootEl.innerHTML = `
-      <div id="modal-backdrop" class="modal-backdrop">
-        <div class="modal-sheet">
-          <div class="sheet-handle" aria-hidden="true"></div>
-          ${content}
+    modalRoot.innerHTML = `<div class="modal-backdrop" id="modal-backdrop"><div class="modal-sheet">${`<div class="sheet-handle"></div>${bodyHtml}`}</div></div>`;
+  }
+  ui.renderedModalKey = key;
+  bindModalEvents(modal);
+}
+
+function buildModalContent(modal) {
+  const room = ui.room;
+  const state = room.state;
+  const host = isHost();
+  const uid = myUid();
+  const closeBtn = `<button type="button" class="icon-btn" id="btn-modal-close" aria-label="${escapeHtml(t('common.close'))}">${ICONS.close}</button>`;
+
+  if (modal.type === 'qr') {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', room.code);
+    const meta = THEME_META[ui.theme] || THEME_META.kawaii;
+    let svgHtml = '';
+    try {
+      const svg = renderQrSvg(url.toString(), 4, {
+        bg: meta.qrBg,
+        fg: meta.qrFg,
+        ariaLabel: t('modal.qr_title')
+      });
+      svgHtml = `<div class="qr-box">${svg}</div>`;
+    } catch (err) {
+      svgHtml = `<div class="form-error">${escapeHtml(formatError(err))}</div>`;
+    }
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(t('modal.qr_title'))}</h2>
+        ${closeBtn}
+      </div>
+      ${svgHtml}
+      <p class="modal-body-text">${escapeHtml(t('modal.qr_hint', { code: room.code }))}</p>
+      <div class="invite-code-big">${escapeHtml(room.code)}</div>
+      <button type="button" class="btn btn-primary btn-block" id="btn-modal-copy-link">${ICONS.copy} ${escapeHtml(t('lobby.copy_link'))}</button>
+    `;
+  }
+
+  if (modal.type === 'log') {
+    const items = (state.log || []).map((entry) => `<div class="log-item">${escapeHtml(formatLogEntry(entry))}</div>`).join('');
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(t('modal.log_title'))}</h2>
+        ${closeBtn}
+      </div>
+      <div class="log-list">${items || `<div class="modal-body-text">${escapeHtml(t('modal.log_empty'))}</div>`}</div>
+    `;
+  }
+
+  if (modal.type === 'rename') {
+    const target = state.players.find((p) => p.uid === modal.targetUid);
+    if (!target) return '';
+    const errHtml = ui.renameError ? `<div class="form-error" role="alert">${escapeHtml(ui.renameError)}</div>` : '';
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(t('modal.rename_title'))}</h2>
+        ${closeBtn}
+      </div>
+      <form id="form-rename" class="modal-actions-stack" novalidate>
+        <div class="field">
+          <label class="field-label" for="input-rename">${escapeHtml(t('modal.rename_label', { old: target.name }))}</label>
+          <input id="input-rename" class="input" type="text" maxlength="20" placeholder="${escapeHtml(t('modal.rename_placeholder'))}" value="${escapeHtml(ui.renameDraft)}" />
         </div>
+        ${errHtml}
+        <button type="submit" class="btn btn-primary btn-block" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('common.save'))}</button>
+      </form>
+    `;
+  }
+
+  if (modal.type === 'confirm') {
+    let title = '';
+    let body = '';
+    let btnLabel = t('common.confirm');
+    if (modal.action === 'close_room') {
+      title = t('modal.confirm_close_title');
+      body = t('modal.confirm_close_body', { code: room.code });
+      btnLabel = t('modal.confirm_close_btn');
+    } else if (modal.action === 'leave_room') {
+      title = t('modal.confirm_leave_title', { code: room.code });
+      body = t('modal.confirm_leave_body');
+      btnLabel = t('modal.confirm_leave_btn');
+    } else if (modal.action === 'kick') {
+      title = t('modal.confirm_kick_title', { name: modal.targetName || '' });
+      body = t('modal.confirm_kick_body');
+      btnLabel = t('modal.confirm_kick_btn');
+    }
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(title)}</h2>
+        ${closeBtn}
+      </div>
+      <p class="modal-body-text">${escapeHtml(body)}</p>
+      <div class="dock-row-2">
+        <button type="button" class="btn btn-secondary" id="btn-confirm-cancel">${escapeHtml(t('common.cancel'))}</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-ok" ${ui.busy ? 'disabled' : ''}>${escapeHtml(btnLabel)}</button>
       </div>
     `;
-    document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
-      if (e.target.id === 'modal-backdrop') closeModal();
-    });
   }
 
-  ui.renderedModalKey = nextKey;
+  if (modal.type === 'penalty') {
+    const pen = state.pendingPenalties?.[modal.targetUid];
+    const target = state.players.find((p) => p.uid === modal.targetUid);
+    if (!pen || !target) return '';
 
-  document.getElementById('modal-close')?.addEventListener('click', closeModal);
-  document.getElementById('btn-modal-copy')?.addEventListener('click', handleCopyInvite);
-  document.getElementById('btn-reconnect-now')?.addEventListener('click', handleReconnectNow);
+    const isPortion = pen.type === 'portion';
+    const title = isPortion
+      ? (pen.safeMode ? t('penalty.portion_safe_title') : t('penalty.portion_title'))
+      : (pen.safeMode ? t('penalty.sip_safe_title') : t('penalty.sip_title'));
+    const subtitle = isPortion
+      ? (pen.safeMode
+          ? t('penalty.portion_safe_sub', { limit: ALCOHOL_PORTION_LIMIT, chips: pen.rebuyAmount || STARTING_CHIPS })
+          : t('penalty.portion_sub', { chips: pen.rebuyAmount || STARTING_CHIPS }))
+      : (pen.safeMode
+          ? t('penalty.sip_safe_sub', { limit: ALCOHOL_PORTION_LIMIT })
+          : t('penalty.sip_sub', { limit: ALCOHOL_PORTION_LIMIT }));
 
-  document.querySelectorAll('[data-transfer-host]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await dispatchCmd('transfer_host', { newHostUid: btn.getAttribute('data-transfer-host') }, 'Права ведущего переданы');
-      closeModal();
-    });
-  });
+    const pips = Array.from({ length: ALCOHOL_PORTION_LIMIT }, (_, i) =>
+      `<span class="portion-pip ${i < (target.alcoholPortions || 0) ? 'filled' : ''}"></span>`
+    ).join('');
 
-  document.querySelectorAll('[data-set-up]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-set-up'), direction: -1 });
-    });
-  });
+    const dareText = Number.isInteger(pen.dareIndex)
+      ? getDareByIndex(pen.dareIndex, getLang())
+      : (pen.dare || getDareByIndex(0, getLang()));
 
-  document.querySelectorAll('[data-set-down]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('move_seat', { targetUid: btn.getAttribute('data-set-down'), direction: 1 });
-    });
-  });
+    const dareHtml = pen.safeMode
+      ? `
+        <div class="dare-card">
+          <div class="dare-label">${escapeHtml(t('penalty.dare_label'))}</div>
+          <div class="dare-text">${escapeHtml(dareText)}</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-reroll-dare" ${ui.busy ? 'disabled' : ''}>${ICONS.refresh} ${escapeHtml(t('penalty.reroll'))}</button>
+        </div>
+      `
+      : '';
 
-  document.querySelectorAll('[data-set-remove]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      dispatchCmd('remove_player', { targetUid: btn.getAttribute('data-set-remove') });
-    });
-  });
+    const actionsHtml = pen.safeMode
+      ? `
+        <button type="button" class="btn btn-info-soft btn-block" data-pen-choice="water" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_water'))}</button>
+        <button type="button" class="btn btn-primary btn-block" data-pen-choice="dare" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_dare'))}</button>
+        <button type="button" class="btn btn-ghost btn-block" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_skip'))}</button>
+      `
+      : `
+        <button type="button" class="btn btn-primary btn-block" data-pen-choice="alcohol" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_alcohol'))}</button>
+        <button type="button" class="btn btn-emerald btn-block" data-pen-choice="non_alc" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_non_alc'))}</button>
+        <button type="button" class="btn btn-ghost btn-block" data-pen-choice="skip" ${ui.busy ? 'disabled' : ''}>${escapeHtml(t('penalty.btn_skip'))}</button>
+      `;
 
-  document.getElementById('btn-close-room-host')?.addEventListener('click', () => {
-    ui.backend?.closeRoomAsHost();
-    clearSessionRoom();
-    teardownBackend();
-    render();
-    showToast('Стол закрыт');
-  });
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(t('penalty.for_player', { name: target.name }))}</h2>
+        ${closeBtn}
+      </div>
+      <div class="dock-self-bar">
+        <span>${escapeHtml(t('penalty.meter', { count: target.alcoholPortions || 0, limit: ALCOHOL_PORTION_LIMIT }))}</span>
+        <div class="portion-meter">${pips}</div>
+      </div>
+      <div class="dare-label">${escapeHtml(title)}</div>
+      <p class="modal-body-text">${escapeHtml(subtitle)}</p>
+      ${dareHtml}
+      <div class="modal-actions-stack">${actionsHtml}</div>
+    `;
+  }
 
-  document.getElementById('btn-leave-room')?.addEventListener('click', () => {
-    if (!(isHost() && ui.backend?.mode === 'p2p')) {
-      clearSessionRoom();
-    }
-    teardownBackend();
-    render();
-  });
+  if (modal.type === 'settings') {
+    const connHtml = ui.backendMode === 'p2p'
+      ? `
+        <div class="settings-group">
+          <div class="settings-label">${escapeHtml(t('modal.conn_section'))}</div>
+          <div class="p2p-status-block">
+            <span data-conn-label>${escapeHtml(getConnLabel())}</span>
+            <span class="mono" data-brokers-label>${escapeHtml(t('modal.brokers_label', { online: ui.connStatus.brokersOnline || 0, total: ui.connStatus.brokersTotal || 2 }))}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-reconnect-now" ${ui.reconnectingNow ? 'disabled' : ''}>
+            ${ICONS.refresh} ${escapeHtml(t('modal.reconnect_btn'))}
+          </button>
+        </div>
+      `
+      : '';
 
-  document.getElementById('btn-reroll-dare')?.addEventListener('click', () => {
-    dispatchCmd('reroll_dare', { targetUid: ui.activeModal.targetUid });
-  });
+    const playerRows = state.players.map((p) => {
+      const canEdit = host || p.uid === uid;
+      const canKick = host && p.uid !== room.hostUid && state.players.length > 1;
+      const editBtn = canEdit
+        ? `<button type="button" class="mini-btn" data-set-edit="${escapeHtml(p.uid)}" title="${escapeHtml(t('lobby.edit_name'))}" aria-label="${escapeHtml(t('lobby.edit_name'))}">${ICONS.edit}</button>`
+        : '';
+      const kickBtn = canKick
+        ? `<button type="button" class="mini-btn mini-btn-danger" data-set-remove="${escapeHtml(p.uid)}" data-set-remove-name="${escapeHtml(p.name)}" title="${escapeHtml(t('lobby.remove_player'))}" aria-label="${escapeHtml(t('lobby.remove_player'))}">${ICONS.close}</button>`
+        : '';
+      const pen = state.pendingPenalties?.[p.uid];
+      const penBtn = pen && (host || p.uid === uid)
+        ? `<button type="button" class="btn btn-warn-soft btn-sm" data-set-penalty="${escapeHtml(p.uid)}">${escapeHtml(t('penalty.banner_btn'))}</button>`
+        : '';
 
-  document.querySelectorAll('[data-pen-choice]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const choice = btn.getAttribute('data-pen-choice');
-      const targetUid = ui.activeModal.targetUid;
-      await dispatchCmd('resolve_penalty', { targetUid, choice });
-      ui.activeModal = null;
-      ui.renderedModalKey = null;
-      renderModal();
-    });
-  });
+      return `
+        <div class="setting-player-row">
+          <span class="setting-player-name">${escapeHtml(p.name)}</span>
+          <div class="roster-controls">${penBtn}${editBtn}${kickBtn}</div>
+        </div>
+      `;
+    }).join('');
+
+    const eveningRows = state.players.map((p) => `
+      <div class="evening-row">
+        <div class="evening-name-line">
+          <span>${escapeHtml(p.name)}</span>
+          <span class="mono">${tp('chips', p.chips)}</span>
+        </div>
+        <div class="evening-metrics">
+          <span>${escapeHtml(t('modal.metric_portions'))}: <strong class="mono">${p.alcoholPortions || 0}/${ALCOHOL_PORTION_LIMIT}</strong></span>
+          <span>${escapeHtml(t('modal.metric_sips'))}: <strong class="mono">${p.sipsCount || 0}</strong></span>
+          <span>${escapeHtml(t('modal.metric_safe'))}: <strong class="mono">${(p.waterCount || 0) + (p.daresCount || 0)}</strong></span>
+        </div>
+      </div>
+    `).join('');
+
+    const dangerHtml = host
+      ? `<button type="button" class="btn btn-danger-soft btn-block" id="btn-close-room-host">${escapeHtml(t('modal.close_room'))}</button>`
+      : `<button type="button" class="btn btn-danger-soft btn-block" id="btn-leave-room">${escapeHtml(t('modal.leave_room'))}</button>`;
+
+    return `
+      <div class="modal-head">
+        <h2 class="modal-title">${escapeHtml(t('modal.settings_title'))}</h2>
+        ${closeBtn}
+      </div>
+      <div class="settings-group">
+        <div class="settings-label">${escapeHtml(t('lang.label'))} &amp; ${escapeHtml(t('theme.label'))}</div>
+        ${renderPrefSwitchers()}
+      </div>
+      ${connHtml}
+      <div class="settings-group">
+        <div class="settings-label">${escapeHtml(t('modal.players_section'))}</div>
+        ${playerRows}
+      </div>
+      <div class="settings-group">
+        <div class="settings-label">${escapeHtml(t('modal.evening_section'))}</div>
+        ${eveningRows}
+      </div>
+      <div class="settings-group">
+        <div class="settings-label">${escapeHtml(t('modal.danger_section'))}</div>
+        ${dangerHtml}
+      </div>
+    `;
+  }
+
+  return '';
 }
 
-// ==================== BOOTSTRAP ====================
-
-function boot() {
-  const session = loadSession();
-  if (session?.playerName) {
-    ui.playerName = session.playerName;
+function dismissActiveModal() {
+  const modal = ui.activeModal;
+  if (modal?.type === 'penalty' && modal.targetUid) {
+    const pen = ui.room?.state?.pendingPenalties?.[modal.targetUid];
+    if (pen) ui.dismissedPenaltyKeys.add(getPenaltyKey(pen));
   }
-
-  const params = new URLSearchParams(window.location.search);
-  const urlRoom = params.get('room');
-  if (urlRoom) {
-    ui.preferredMode = 'p2p';
-    ui.homeTab = 'join';
-    ui.joinCode = urlRoom.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  }
-
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && ui.activeModal) {
-      closeModal();
-    }
-  });
-
-  // Unlock Web Audio on first user tap (iOS Safari requirement)
-  window.addEventListener('pointerdown', unlockAudio, { once: true, passive: true });
-
-  render();
+  ui.activeModal = null;
+  renderModal();
 }
 
-boot();
+function bindModalEvents(modal) {
+  bindPrefSwitcherEvents(modalRoot);
+
+  const backdrop = document.getElementById('modal-backdrop');
+  if (backdrop) {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) dismissActiveModal();
+    });
+  }
+
+  const closeBtn = document.getElementById('btn-modal-close');
+  if (closeBtn) closeBtn.addEventListener('click', dismissActiveModal);
+
+  if (modal.type === 'qr') {
+    const copyBtn = document.getElementById('btn-modal-copy-link');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', ui.room.code);
+        copyText(url.toString(), t('lobby.link_copied'));
+      });
+    }
+  }
+
+  if (modal.type === 'rename') {
+    const input = document.getElementById('input-rename');
+    if (input) {
+      input.focus();
+      try { input.select(); } catch { /* ignore */ }
+      input.addEventListener('input', (e) => {
+        ui.renameDraft = e.target.value;
+      });
+    }
+    const form = document.getElementById('form-rename');
+    if (form) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const newName = ui.renameDraft.trim().slice(0, 20);
+        if (!newName) {
+          ui.renameError = t('home.err_name');
+          renderModal();
+          return;
+        }
+        const targetUid = modal.targetUid;
+        const ok = await runLocked(
+          async () => {
+            await dispatchCmd('rename_player', { targetUid, name: newName });
+            const isSelfSession = ui.backendMode === 'local'
+              ? targetUid === ui.room.hostUid
+              : targetUid === myUid();
+            if (isSelfSession) {
+              ui.playerName = newName;
+              const s = loadSession();
+              if (s) {
+                s.playerName = newName;
+                saveSession(s);
+              }
+              if (ui.backend && 'guestName' in ui.backend) {
+                ui.backend.guestName = newName;
+              }
+            }
+          },
+          {
+            onError: (err) => {
+              ui.renameError = formatError(err);
+            }
+          }
+        );
+        if (ok) {
+          ui.renameError = null;
+          ui.activeModal = null;
+          showToast(t('modal.rename_saved'), 'success', 2000);
+          render();
+        } else {
+          renderModal();
+        }
+      });
+    }
+  }
+
+  if (modal.type === 'confirm') {
+    const cancel = document.getElementById('btn-confirm-cancel');
+    if (cancel) cancel.addEventListener('click', dismissActiveModal);
+
+    const okBtn = document.getElementById('btn-confirm-ok');
+    if (okBtn) {
+      okBtn.addEventListener('click', async () => {
+        if (modal.action === 'close_room') {
+          ui.backend?.closeRoomAsHost();
+          clearSession();
+          teardownBackend();
+        } else if (modal.action === 'leave_room') {
+          clearSession();
+          teardownBackend();
+        } else if (modal.action === 'kick') {
+          const ok = await runLocked(() => dispatchCmd('remove_player', { targetUid: modal.targetUid }, ui.room.hostUid));
+          if (ok) {
+            ui.activeModal = null;
+            renderModal();
+          }
+        }
+      });
+    }
+  }
+
+  if (modal.type === 'penalty') {
+    const reroll = document.getElementById('btn-reroll-dare');
+    if (reroll) {
+      reroll.addEventListener('click', () => {
+        const targetUid = ui.activeModal?.targetUid;
+        if (!targetUid) return;
+        runLocked(() => dispatchCmd('reroll_dare', { targetUid }));
+      });
+    }
+
+    modalRoot.querySelectorAll('[data-pen-choice]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const choice = btn.getAttribute('data-pen-choice');
+        const targetUid = ui.activeModal?.targetUid;
+        if (!targetUid) return;
+        const ok = await runLocked(() => dispatchCmd('resolve_penalty', { targetUid, choice }));
+        if (ok) {
+          ui.activeModal = null;
+          renderModal();
+        }
+      });
+    });
+  }
+
+  if (modal.type === 'settings') {
+    const reconn = document.getElementById('btn-reconnect-now');
+    if (reconn) reconn.addEventListener('click', () => handleReconnectNow());
+
+    modalRoot.querySelectorAll('[data-set-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => openRenameModal(btn.getAttribute('data-set-edit')));
+    });
+
+    modalRoot.querySelectorAll('[data-set-remove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ui.activeModal = {
+          type: 'confirm',
+          action: 'kick',
+          targetUid: btn.getAttribute('data-set-remove'),
+          targetName: btn.getAttribute('data-set-remove-name')
+        };
+        renderModal();
+      });
+    });
+
+    modalRoot.querySelectorAll('[data-set-penalty]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ui.activeModal = { type: 'penalty', targetUid: btn.getAttribute('data-set-penalty') };
+        renderModal();
+      });
+    });
+
+    const closeRoom = document.getElementById('btn-close-room-host');
+    if (closeRoom) {
+      closeRoom.addEventListener('click', () => {
+        ui.activeModal = { type: 'confirm', action: 'close_room' };
+        renderModal();
+      });
+    }
+
+    const leaveRoom = document.getElementById('btn-leave-room');
+    if (leaveRoom) {
+      leaveRoom.addEventListener('click', () => {
+        ui.activeModal = { type: 'confirm', action: 'leave_room' };
+        renderModal();
+      });
+    }
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.activeModal) {
+    dismissActiveModal();
+  }
+});
+
+// Boot
+const savedSession = loadSession();
+if (savedSession?.playerName) {
+  ui.playerName = savedSession.playerName;
+}
+render();

@@ -1,8 +1,9 @@
 /**
  * Minimal zero-dependency MQTT 3.1.1 over WebSocket (WSS) client.
  * Uses pure binary framing with proper UTF-8 byte lengths (safe for Cyrillic & emoji).
- * Works across Safari iOS, Android Chrome, Firefox, and in-app WebViews over port 443/8884/8084.
+ * Hardened for iOS Safari / Android Chrome lock-screen throttling and half-open mobile sockets.
  */
+import { makeError } from './i18n.js';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -22,6 +23,9 @@ export function encodeRemainingLength(length) {
 export function encodeUtf8String(str) {
   const bytes = textEncoder.encode(String(str));
   const len = bytes.length;
+  if (len > 0xffff) {
+    throw makeError('MQTT_STRING_TOO_LONG', 'MQTT string exceeds 65535 UTF-8 bytes');
+  }
   const out = new Uint8Array(2 + len);
   out[0] = (len >>> 8) & 0xff;
   out[1] = len & 0xff;
@@ -43,11 +47,14 @@ function concatBytes(chunks) {
 
 function wrapPacket(headerByte, bodyChunks) {
   const body = concatBytes(bodyChunks);
+  if (body.length > 268435455) {
+    throw makeError('MQTT_PACKET_TOO_LARGE', 'MQTT packet exceeds maximum size');
+  }
   const remLen = Uint8Array.from(encodeRemainingLength(body.length));
   return concatBytes([Uint8Array.of(headerByte), remLen, body]);
 }
 
-export function encodeConnect(clientId, keepAliveSec = 25) {
+export function encodeConnect(clientId, keepAliveSec = 20) {
   const protoName = encodeUtf8String('MQTT');
   const protoLevel = Uint8Array.of(0x04); // MQTT 3.1.1
   const connectFlags = Uint8Array.of(0x02); // Clean Session
@@ -76,6 +83,10 @@ export function encodePingreq() {
   return Uint8Array.of(0xc0, 0x00);
 }
 
+export function encodePuback(packetId) {
+  return Uint8Array.of(0x40, 0x02, (packetId >>> 8) & 0xff, packetId & 0xff);
+}
+
 export function encodeDisconnect() {
   return Uint8Array.of(0xe0, 0x00);
 }
@@ -96,7 +107,6 @@ export function parseMqttPackets(input) {
     const type = (header >>> 4) & 0x0f;
     const flags = header & 0x0f;
 
-    // Decode variable-length remainingLength
     let multiplier = 1;
     let remainingLength = 0;
     let idx = offset + 1;
@@ -111,13 +121,12 @@ export function parseMqttPackets(input) {
       }
       multiplier *= 128;
       if (multiplier > 128 * 128 * 128) {
-        // Malformed remaining length — discard buffer cleanly
         return { packets, remainder: new Uint8Array(0) };
       }
     }
 
     if (!hasLength || buf.length - idx < remainingLength) {
-      break; // Wait for remaining bytes
+      break;
     }
 
     const bodyStart = idx;
@@ -125,14 +134,12 @@ export function parseMqttPackets(input) {
     const body = buf.subarray(bodyStart, bodyEnd);
 
     if (type === 2 && body.length >= 2) {
-      // CONNACK
       packets.push({
         type: 'connack',
         sessionPresent: Boolean(body[0] & 0x01),
         returnCode: body[1]
       });
     } else if (type === 3 && body.length >= 2) {
-      // PUBLISH
       const qos = (flags >>> 1) & 0x03;
       const retain = Boolean(flags & 0x01);
       const topicLen = (body[0] << 8) | body[1];
@@ -142,21 +149,21 @@ export function parseMqttPackets(input) {
         pOffset += topicLen;
         let packetId = null;
         if (qos > 0) {
-          if (pOffset + 2 <= body.length) {
-            packetId = (body[pOffset] << 8) | body[pOffset + 1];
-            pOffset += 2;
+          if (pOffset + 2 > body.length) {
+            offset = bodyEnd;
+            continue;
           }
+          packetId = (body[pOffset] << 8) | body[pOffset + 1];
+          pOffset += 2;
         }
         const payload = textDecoder.decode(body.subarray(pOffset));
         packets.push({ type: 'publish', topic, payload, qos, retain, packetId });
       }
     } else if (type === 9 && body.length >= 2) {
-      // SUBACK
       const packetId = (body[0] << 8) | body[1];
       const returnCodes = Array.from(body.subarray(2));
       packets.push({ type: 'suback', packetId, returnCodes });
     } else if (type === 13) {
-      // PINGRESP
       packets.push({ type: 'pingresp' });
     }
 
@@ -174,7 +181,7 @@ export class MqttWsClient {
     url,
     {
       clientId,
-      keepAlive = 25,
+      keepAlive = 20,
       WebSocketCtor = globalThis.WebSocket,
       onMessage,
       onOpen,
@@ -199,9 +206,12 @@ export class MqttWsClient {
     this.pendingSubAcks = new Map();
     this.pingTimer = null;
     this.lastInboundAt = 0;
+    this._pongDeadline = 0;
+    this._pongTimer = null;
     this._connectResolve = null;
     this._connectReject = null;
     this._connectTimer = null;
+    this._blobChain = Promise.resolve();
   }
 
   get isOpen() {
@@ -210,19 +220,29 @@ export class MqttWsClient {
 
   connect(timeoutMs = 7000) {
     if (this.closedByUser) {
-      return Promise.reject(new Error('Client already closed'));
+      return Promise.reject(makeError('CONN_CLOSED', 'Соединение закрыто'));
     }
     if (typeof this.WebSocketCtor !== 'function') {
-      return Promise.reject(new Error('WebSocket не поддерживается этим браузером'));
+      return Promise.reject(makeError('WS_UNSUPPORTED', 'WebSocket не поддерживается этим браузером'));
     }
+
+    // Tear down any previous socket/timer cleanly before re-connecting
+    if (this.ws) {
+      this._detachAndCloseWs(this.ws, false);
+      this.ws = null;
+    }
+    this.buffer = new Uint8Array(0);
+    this._pongDeadline = 0;
 
     return new Promise((resolve, reject) => {
       let settled = false;
       const done = (fn, val) => {
         if (settled) return;
         settled = true;
-        clearTimeout(this._connectTimer);
-        this._connectTimer = null;
+        if (this._connectTimer) {
+          clearTimeout(this._connectTimer);
+          this._connectTimer = null;
+        }
         this._connectResolve = null;
         this._connectReject = null;
         fn(val);
@@ -232,8 +252,7 @@ export class MqttWsClient {
       this._connectReject = (e) => done(reject, e);
 
       this._connectTimer = setTimeout(() => {
-        this._forceCloseSocket();
-        done(reject, new Error(`Таймаут подключения к ${this.url}`));
+        this._forceCloseSocket(makeError('MQTT_TIMEOUT', `Таймаут подключения к ${this.url}`));
       }, timeoutMs);
 
       let ws;
@@ -249,27 +268,27 @@ export class MqttWsClient {
 
       ws.onopen = () => {
         if (this.closedByUser || this.ws !== ws) {
-          this._forceCloseSocket();
+          this._detachAndCloseWs(ws, false);
           return;
         }
         this.lastInboundAt = Date.now();
         try {
           ws.send(encodeConnect(this.clientId, this.keepAlive));
         } catch (err) {
-          done(reject, err);
+          this._forceCloseSocket(err);
         }
       };
 
       ws.onmessage = (ev) => {
         if (this.closedByUser || this.ws !== ws) return;
-        this._handleRawEventData(ev?.data);
+        this._handleRawEventData(ev?.data, ws);
       };
 
       ws.onerror = (err) => {
         if (this.ws !== ws) return;
         if (this.onError) this.onError(err);
         if (!settled) {
-          done(reject, new Error(`Ошибка WebSocket (${this.url})`));
+          done(reject, makeError('CONN_CLOSED', `Ошибка WebSocket (${this.url})`));
         }
       };
 
@@ -277,21 +296,20 @@ export class MqttWsClient {
         if (this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
+        this.ws = null;
         this._stopKeepalive();
-        this._rejectAllSubs(new Error('Соединение закрыто'));
+        this._rejectAllSubs(makeError('CONN_CLOSED', 'Соединение закрыто'));
         if (!settled) {
-          done(reject, new Error(`Соединение прервано (${this.url})`));
+          done(reject, makeError('CONN_CLOSED', `Соединение прервано (${this.url})`));
         }
         if (wasConnected && this.onClose && !this.closedByUser) {
-          this.onClose();
-        } else if (!wasConnected && this.onClose && !this.closedByUser && settled) {
           this.onClose();
         }
       };
     });
   }
 
-  _handleRawEventData(data) {
+  _handleRawEventData(data, ws) {
     if (!data) return;
     if (data instanceof ArrayBuffer) {
       this._appendBytes(new Uint8Array(data));
@@ -300,10 +318,13 @@ export class MqttWsClient {
     } else if (ArrayBuffer.isView(data)) {
       this._appendBytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
     } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-      data
-        .arrayBuffer()
+      // Serialize Blob reads in FIFO order so fragmented frames never reorder
+      this._blobChain = this._blobChain
+        .then(() => data.arrayBuffer())
         .then((ab) => {
-          if (!this.closedByUser) this._appendBytes(new Uint8Array(ab));
+          if (!this.closedByUser && this.ws === ws) {
+            this._appendBytes(new Uint8Array(ab));
+          }
         })
         .catch(() => {
           // ignore blob decode error
@@ -313,11 +334,18 @@ export class MqttWsClient {
 
   _appendBytes(chunk) {
     this.lastInboundAt = Date.now();
+    this._pongDeadline = 0;
+    if (this._pongTimer) {
+      clearTimeout(this._pongTimer);
+      this._pongTimer = null;
+    }
+
     const combined = this.buffer.length === 0 ? chunk : concatBytes([this.buffer, chunk]);
     const { packets, remainder } = parseMqttPackets(combined);
     this.buffer = remainder;
 
     for (const pkt of packets) {
+      if (this.closedByUser) break;
       if (pkt.type === 'connack') {
         if (pkt.returnCode === 0) {
           this.connected = true;
@@ -325,27 +353,41 @@ export class MqttWsClient {
           if (this.onOpen) this.onOpen();
           if (this._connectResolve) this._connectResolve(this);
         } else {
-          const err = new Error(`MQTT CONNACK отказано (код ${pkt.returnCode})`);
-          this._forceCloseSocket();
-          if (this._connectReject) this._connectReject(err);
+          const err = makeError('MQTT_CONNACK', `MQTT CONNACK отказано (код ${pkt.returnCode})`, {
+            code: pkt.returnCode
+          });
+          this._forceCloseSocket(err);
+          break;
         }
       } else if (pkt.type === 'suback') {
         const entry = this.pendingSubAcks.get(pkt.packetId);
         if (entry) {
           clearTimeout(entry.timer);
           this.pendingSubAcks.delete(pkt.packetId);
-          entry.resolve(pkt.returnCodes);
+          const rejected = Array.isArray(pkt.returnCodes) && pkt.returnCodes.some((c) => c === 0x80);
+          if (rejected) {
+            entry.reject(makeError('MQTT_SUB_REJECTED', 'Сервер отклонил подписку на канал'));
+          } else {
+            entry.resolve(pkt.returnCodes);
+          }
         }
       } else if (pkt.type === 'publish') {
+        if (pkt.qos === 1 && pkt.packetId !== null && this.ws && this.ws.readyState === 1) {
+          try {
+            this.ws.send(encodePuback(pkt.packetId));
+          } catch {
+            // ignore
+          }
+        }
         if (this.onMessage) this.onMessage(pkt.topic, pkt.payload, pkt);
+        if (this.closedByUser) break;
       }
-      // pingresp automatically refreshes lastInboundAt above
     }
   }
 
   subscribe(topics, timeoutMs = 5000) {
     if (!this.isOpen) {
-      return Promise.reject(new Error('WebSocket не подключён'));
+      return Promise.reject(makeError('CONN_CLOSED', 'WebSocket не подключён'));
     }
     const list = Array.isArray(topics) ? topics : [topics];
     const packetId = this.nextPacketId++;
@@ -354,7 +396,7 @@ export class MqttWsClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingSubAcks.delete(packetId);
-        reject(new Error('Таймаут подписки на канал'));
+        reject(makeError('MQTT_SUB_TIMEOUT', 'Таймаут подписки на канал'));
       }, timeoutMs);
 
       this.pendingSubAcks.set(packetId, { resolve, reject, timer });
@@ -363,6 +405,7 @@ export class MqttWsClient {
       } catch (err) {
         clearTimeout(timer);
         this.pendingSubAcks.delete(packetId);
+        this._forceCloseSocket(err);
         reject(err);
       }
     });
@@ -373,26 +416,55 @@ export class MqttWsClient {
     try {
       this.ws.send(encodePublish(topic, payloadStr, opts));
       return true;
-    } catch {
+    } catch (err) {
+      this._forceCloseSocket(err);
+      return false;
+    }
+  }
+
+  /**
+   * Immediately send a PINGREQ and arm a fast dead-socket deadline (used on tab wake-up / reconnectNow).
+   */
+  pingNow(pongTimeoutMs = 4500) {
+    if (this.closedByUser || !this.ws || this.ws.readyState !== 1) return false;
+    if (this._pongDeadline && Date.now() > this._pongDeadline) {
+      this._forceCloseSocket();
+      return false;
+    }
+    try {
+      this.ws.send(encodePingreq());
+      if (!this._pongDeadline) {
+        this._pongDeadline = Date.now() + pongTimeoutMs;
+      }
+      if (!this._pongTimer) {
+        this._pongTimer = setTimeout(() => {
+          this._pongTimer = null;
+          if (!this.closedByUser && this._pongDeadline && Date.now() >= this._pongDeadline) {
+            this._forceCloseSocket();
+          }
+        }, pongTimeoutMs + 50);
+      }
+      return true;
+    } catch (err) {
+      this._forceCloseSocket(err);
       return false;
     }
   }
 
   _startKeepalive() {
     this._stopKeepalive();
+    const pingEveryMs = Math.max(8000, this.keepAlive * 500);
     this.pingTimer = setInterval(() => {
       if (this.closedByUser || !this.ws || this.ws.readyState !== 1) return;
-      // Dead-socket watchdog: if nothing arrived for 2x ping interval + grace, force close so reconnect runs
-      if (Date.now() - this.lastInboundAt > 32000) {
+      const now = Date.now();
+      if (this._pongDeadline && now > this._pongDeadline) {
         this._forceCloseSocket();
         return;
       }
-      try {
-        this.ws.send(encodePingreq());
-      } catch {
-        this._forceCloseSocket();
+      if (!this._pongDeadline && now - this.lastInboundAt >= pingEveryMs) {
+        this.pingNow(4500);
       }
-    }, 15000);
+    }, 4000);
   }
 
   _stopKeepalive() {
@@ -400,6 +472,11 @@ export class MqttWsClient {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this._pongTimer) {
+      clearTimeout(this._pongTimer);
+      this._pongTimer = null;
+    }
+    this._pongDeadline = 0;
   }
 
   _rejectAllSubs(err) {
@@ -410,13 +487,46 @@ export class MqttWsClient {
     }
   }
 
-  _forceCloseSocket() {
-    if (this.ws) {
+  _detachAndCloseWs(ws, sendDisconnect = false) {
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    if (sendDisconnect && ws.readyState === 1) {
       try {
-        this.ws.close();
+        ws.send(encodeDisconnect());
       } catch {
         // ignore
       }
+    }
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  _forceCloseSocket(err = makeError('CONN_CLOSED', 'Соединение закрыто')) {
+    const wasConnected = this.connected;
+    const oldWs = this.ws;
+    this.connected = false;
+    this.ws = null;
+    this.buffer = new Uint8Array(0);
+    this._stopKeepalive();
+    if (this._connectTimer) {
+      clearTimeout(this._connectTimer);
+      this._connectTimer = null;
+    }
+    if (oldWs) {
+      this._detachAndCloseWs(oldWs, false);
+    }
+    this._rejectAllSubs(err);
+    if (this._connectReject) {
+      this._connectReject(err);
+    }
+    if (wasConnected && this.onClose && !this.closedByUser) {
+      this.onClose();
     }
   }
 
@@ -428,21 +538,16 @@ export class MqttWsClient {
       clearTimeout(this._connectTimer);
       this._connectTimer = null;
     }
-    this._rejectAllSubs(new Error('Соединение закрыто'));
-    if (this.ws) {
-      try {
-        if (this.ws.readyState === 1) {
-          this.ws.send(encodeDisconnect());
-        }
-      } catch {
-        // ignore
-      }
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
+    const err = makeError('CONN_CLOSED', 'Соединение закрыто');
+    this._rejectAllSubs(err);
+    if (this._connectReject) {
+      this._connectReject(err);
     }
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      this._detachAndCloseWs(oldWs, true);
+    }
+    this.buffer = new Uint8Array(0);
   }
 }

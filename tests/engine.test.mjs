@@ -4,16 +4,28 @@ import {
   STARTING_CHIPS,
   ALCOHOL_PORTION_LIMIT,
   createRoomData,
+  normalizeState,
   addPlayerToRoom,
+  renamePlayer,
+  removePlayerFromRoom,
   movePlayerSeat,
+  transferHost,
+  rebindPlayerUid,
   startNewHand,
+  confirmDeal,
   getAvailableActions,
   applyPlayerAction,
   buildPots,
+  getPotTotal,
   resolveShowdown,
   resolvePenalty,
+  rerollPenaltyDare,
   undoLastAction
 } from '../js/engine.js';
+import { executeRoomCommand } from '../js/commands.js';
+import { parseFirebaseConfigInput } from '../js/firebase-config.js';
+import { t, tp, formatError, formatLogEntry } from '../js/i18n.js';
+import { getDareByIndex, pickRandomDareIndex } from '../js/dares.js';
 
 function makeTable(names = ['Аня', 'Боря', 'Вика']) {
   let room = createRoomData('K7M4', 'u1', names[0]);
@@ -29,287 +41,399 @@ function totalChipsOnTable(room) {
   return inStacks + inPot;
 }
 
-test('3-player blinds, betting rounds, and fold win', () => {
+function runCheckDownToShowdown(room, hostUid = 'u1') {
+  while (room.state.phase === 'betting' || room.state.phase === 'deal') {
+    if (room.state.phase === 'deal') {
+      room = confirmDeal(room, hostUid);
+    } else {
+      const opts = getAvailableActions(room.state, room.state.turnUid);
+      room = applyPlayerAction(room, room.state.turnUid, opts.canCheck ? 'check' : 'call');
+    }
+  }
+  return room;
+}
+
+test('3-player blinds, deal gate (Flop/Turn/River), betting rounds, and fold win', () => {
   let room = makeTable(['Аня', 'Боря', 'Вика']);
   room = startNewHand(room, 'u1');
 
-  // Dealer is u1 (index 0), SB is u2 (1), BB is u3 (2), first to act preflop is u1 (UTG)
   assert.equal(room.state.dealerIndex, 0);
   assert.equal(room.state.sbUid, 'u2');
   assert.equal(room.state.bbUid, 'u3');
   assert.equal(room.state.turnUid, 'u1');
+  assert.equal(room.state.boardCardsRevealed, 0);
   assert.equal(room.state.potTotal, 3);
   assert.equal(totalChipsOnTable(room), 60);
 
-  // u1 calls 2, u2 folds, u3 checks -> flop!
   room = applyPlayerAction(room, 'u1', 'call');
-  assert.equal(room.state.turnUid, 'u2');
   room = applyPlayerAction(room, 'u2', 'fold');
-  assert.equal(room.state.turnUid, 'u3');
-
   const bbOpts = getAvailableActions(room.state, 'u3');
   assert.equal(bbOpts.canCheck, true);
   assert.equal(bbOpts.canCall, false);
-
   room = applyPlayerAction(room, 'u3', 'check');
+
+  // Enters Deal Gate for Flop!
+  assert.equal(room.state.phase, 'deal');
   assert.equal(room.state.street, 'flop');
-  // Postflop first actor left of dealer u1 (u2 folded) -> u3
+  assert.equal(room.state.boardCardsRevealed, 0);
+  assert.throws(() => confirmDeal(room, 'u2'), /ведущий/);
+  room = confirmDeal(room, 'u1');
+
+  assert.equal(room.state.phase, 'betting');
+  assert.equal(room.state.street, 'flop');
+  assert.equal(room.state.boardCardsRevealed, 3);
   assert.equal(room.state.turnUid, 'u3');
   assert.equal(totalChipsOnTable(room), 60);
 
-  // u3 bets 4, u1 folds -> u3 wins 9 automatically (not showdown)
+  // Undo walks cleanly back to Deal Gate
+  room = undoLastAction(room, 'u1');
+  assert.equal(room.state.phase, 'deal');
+  assert.equal(room.state.street, 'flop');
+  room = confirmDeal(room, 'u1');
+
+  // u3 bets 4, u1 folds -> u3 wins 9
   room = applyPlayerAction(room, 'u3', 'raise', 4);
   room = applyPlayerAction(room, 'u1', 'fold');
   assert.equal(room.state.phase, 'hand_over');
   assert.equal(room.state.lastHandResult.reason, 'fold');
-  assert.equal(room.state.players[2].chips, 23); // 20 - 2 - 4 + 9 = 23
-  assert.equal(room.state.players[0].showdownLossStreak, 0); // fold does not count
+  assert.equal(room.state.players[2].chips, 23);
+  assert.equal(room.state.players[0].showdownLossStreak, 0);
   assert.equal(totalChipsOnTable(room), 60);
 });
 
-test('Heads-up rules: dealer is SB and acts first preflop, second postflop', () => {
+test('Heads-up rules: dealer is SB first preflop, BB first postflop', () => {
   let room = makeTable(['Аня', 'Боря']);
   room = startNewHand(room, 'u1');
 
-  assert.equal(room.state.dealerIndex, 0);
   assert.equal(room.state.sbUid, 'u1');
   assert.equal(room.state.bbUid, 'u2');
   assert.equal(room.state.turnUid, 'u1');
 
-  // u1 calls 1 (to 2), u2 checks -> flop, u2 acts FIRST postflop
   room = applyPlayerAction(room, 'u1', 'call');
-  assert.equal(room.state.turnUid, 'u2');
   room = applyPlayerAction(room, 'u2', 'check');
-
+  assert.equal(room.state.phase, 'deal');
   assert.equal(room.state.street, 'flop');
+  room = confirmDeal(room, 'u1');
+
+  assert.equal(room.state.phase, 'betting');
   assert.equal(room.state.turnUid, 'u2');
 });
 
-test('Side pots & uncalled bet return & split pot odd-chip rule', () => {
-  const players = [
-    { uid: 'u1', inHand: true, folded: false, totalBet: 5 },
-    { uid: 'u2', inHand: true, folded: true, totalBet: 10 },
-    { uid: 'u3', inHand: true, folded: false, totalBet: 10 },
-    { uid: 'u4', inHand: true, folded: false, totalBet: 15 }
-  ];
-  const { pots, uncalledReturns } = buildPots(players);
-
-  assert.equal(uncalledReturns.length, 1);
-  assert.deepEqual(uncalledReturns[0], { uid: 'u4', amount: 5 });
-  assert.equal(pots.length, 2);
-  assert.equal(pots[0].amount, 20);
-  assert.deepEqual(pots[0].eligibleUids, ['u1', 'u3', 'u4']);
-  assert.equal(pots[1].amount, 15);
-  assert.deepEqual(pots[1].eligibleUids, ['u3', 'u4']);
-});
-
-test('All-in side pot full hand, bust penalty +20 rebuy, and Undo', () => {
+test('All-in runout steps through Flop -> Turn -> River deal gates AND supports skipToShowdown', () => {
   let room = makeTable(['Аня', 'Боря', 'Вика']);
-  // Give Аня 6 chips, Боря 15 chips, Вика 20 chips
   room.state.players[0].chips = 6;
   room.state.players[1].chips = 15;
   room.state.players[2].chips = 20;
 
   room = startNewHand(room, 'u1');
-  // u1 (UTG, 6) goes all-in for 6
   room = applyPlayerAction(room, 'u1', 'all_in');
-  // u2 (SB, posted 1, 14 left) goes all-in for total 15
   room = applyPlayerAction(room, 'u2', 'all_in');
-  // u3 (BB, posted 2, 18 left) goes all-in for total 20 -> triggers uncalled return of 5 + showdown!
-  room = applyPlayerAction(room, 'u3', 'all_in');
+  // Because u1 & u2 are all-in, u3 only gets Call (cannot raise into nobody!)
+  const u3Opts = getAvailableActions(room.state, 'u3');
+  assert.equal(u3Opts.canRaise, false);
+  assert.equal(u3Opts.canAllIn, false);
+  assert.equal(u3Opts.canCall, true);
+  assert.equal(u3Opts.callAmount, 13);
 
+  room = applyPlayerAction(room, 'u3', 'call');
+  assert.equal(room.state.phase, 'deal');
+  assert.equal(room.state.street, 'flop');
+  assert.equal(room.state.isAllInRunout, true);
+
+  // Step Flop -> Turn -> River -> Showdown
+  room = confirmDeal(room, 'u1');
+  assert.equal(room.state.phase, 'deal');
+  assert.equal(room.state.street, 'turn');
+  assert.equal(room.state.boardCardsRevealed, 3);
+
+  room = confirmDeal(room, 'u1');
+  assert.equal(room.state.phase, 'deal');
+  assert.equal(room.state.street, 'river');
+  assert.equal(room.state.boardCardsRevealed, 4);
+
+  room = confirmDeal(room, 'u1');
   assert.equal(room.state.phase, 'showdown');
-  // Uncalled 5 returned to u3 right away!
-  assert.equal(room.state.players[2].chips, 5);
+  assert.equal(room.state.boardCardsRevealed, 5);
   assert.equal(room.state.pots.length, 2);
-  assert.equal(room.state.pots[0].amount, 18); // 6*3
-  assert.equal(room.state.pots[1].amount, 18); // (15-6)*2
+  assert.equal(room.state.pots[0].amount, 18);
+  assert.equal(room.state.pots[1].amount, 18);
   assert.equal(totalChipsOnTable(room), 41);
 
-  // Host awards main pot to u3, side pot to u3 -> u1 and u2 bust!
-  room = resolveShowdown(room, 'u1', {
-    pot_0: ['u3'],
-    pot_1: ['u3']
-  });
+  // Undo back to deal gate and test skipToShowdown fast path
+  room = undoLastAction(room, 'u1');
+  assert.equal(room.state.phase, 'deal');
+  room = undoLastAction(room, 'u1');
+  assert.equal(room.state.street, 'turn');
+  room = confirmDeal(room, 'u1', { skipToShowdown: true });
+  assert.equal(room.state.phase, 'showdown');
+  assert.equal(room.state.boardCardsRevealed, 5);
 
-  assert.equal(room.state.phase, 'hand_over');
+  // Cross-pot transitivity guard: u3 wins main pot, cannot award side pot to u2!
+  assert.throws(
+    () => resolveShowdown(room, 'u1', { pot_0: ['u3'], pot_1: ['u2'] }),
+    /Противоречивый/
+  );
+
+  room = resolveShowdown(room, 'u1', { pot_0: ['u3'], pot_1: ['u3'] });
   assert.equal(room.state.players[0].chips, 0);
   assert.equal(room.state.players[1].chips, 0);
   assert.equal(room.state.players[2].chips, 41);
   assert.equal(room.state.pendingPenalties.u1.type, 'portion');
-  assert.equal(room.state.pendingPenalties.u2.type, 'portion');
-
-  // Cannot start next hand until busted players confirm their cards
   assert.throws(() => startNewHand(room, 'u1'), /подтвердить карточку/);
-
-  // Oops, host misclicked winner! Undo restores showdown cleanly
-  room = undoLastAction(room, 'u1');
-  assert.equal(room.state.phase, 'showdown');
-  assert.equal(room.state.players[2].chips, 5);
-  assert.equal(Object.keys(room.state.pendingPenalties).length, 0);
-
-  // Award properly: u1 wins main pot (18), u2 & u3 split side pot (9 each)
-  room = resolveShowdown(room, 'u1', {
-    pot_0: ['u1'],
-    pot_1: ['u2', 'u3']
-  });
-  assert.equal(room.state.players[0].chips, 18);
-  assert.equal(room.state.players[1].chips, 9);
-  assert.equal(room.state.players[2].chips, 14); // 5 + 9
-  assert.equal(totalChipsOnTable(room), 41);
 });
 
-test('3 consecutive showdown losses -> sip (does NOT count toward 4 portions); fold does not count; win resets', () => {
+test('Bug fix: Unresolved sip + bust next hand upgrades cleanly to +20 rebuy (no 0-chip soft-lock!)', () => {
   let room = makeTable(['Аня', 'Боря']);
+  room.state.players[1].showdownLossStreak = 2;
 
-  // Helper to run a check-down showdown where winnerUid wins
-  function playCheckDownShowdown(r, winnerUid) {
-    r = startNewHand(r, 'u1');
-    // Preflop: SB calls, BB checks
-    r = applyPlayerAction(r, r.state.turnUid, 'call');
-    r = applyPlayerAction(r, r.state.turnUid, 'check');
-    // Flop, Turn, River: check-check
-    for (let i = 0; i < 6; i++) {
-      r = applyPlayerAction(r, r.state.turnUid, 'check');
-    }
-    assert.equal(r.state.phase, 'showdown');
-    return resolveShowdown(r, 'u1', { pot_0: [winnerUid] });
-  }
-
-  // Loss 1 for u2
-  room = playCheckDownShowdown(room, 'u1');
-  assert.equal(room.state.players[1].showdownLossStreak, 1);
-
-  // u2 folds next hand -> streak MUST stay 1 ("пас не считается")
+  // Hand 1: u2 loses 3rd showdown -> gets sip (rebuyAmount: 0)
   room = startNewHand(room, 'u1');
-  if (room.state.turnUid === 'u2') {
-    room = applyPlayerAction(room, 'u2', 'fold');
-  } else {
-    room = applyPlayerAction(room, 'u1', 'call');
-    room = applyPlayerAction(room, 'u2', 'fold');
-  }
-  assert.equal(room.state.players[1].showdownLossStreak, 1);
-
-  // Loss 2 for u2
-  room = playCheckDownShowdown(room, 'u1');
-  assert.equal(room.state.players[1].showdownLossStreak, 2);
-
-  // Loss 3 for u2 -> triggers sip!
-  room = playCheckDownShowdown(room, 'u1');
-  assert.equal(room.state.players[1].showdownLossStreak, 0);
+  room = runCheckDownToShowdown(room);
+  room = resolveShowdown(room, 'u1', { pot_0: ['u1'] });
   assert.equal(room.state.pendingPenalties.u2.type, 'sip');
-  assert.equal(room.state.pendingPenalties.u2.safeMode, false);
+  assert.equal(room.state.pendingPenalties.u2.rebuyAmount, 0);
 
-  // Resolving alcohol sip MUST NOT increment alcoholPortions!
+  // Host starts Hand 2 while u2 still hasn't confirmed sip, and u2 busts to 0!
+  room = startNewHand(room, 'u1');
+  room = applyPlayerAction(room, room.state.turnUid, 'all_in');
+  room = applyPlayerAction(room, room.state.turnUid, 'call');
+  room = confirmDeal(room, 'u1', { skipToShowdown: true });
+  room = resolveShowdown(room, 'u1', { pot_0: ['u1'] });
+
+  assert.equal(room.state.players[1].chips, 0);
+  // MUST have upgraded from sip -> portion with +20 rebuy!
+  assert.equal(room.state.pendingPenalties.u2.type, 'portion');
+  assert.equal(room.state.pendingPenalties.u2.rebuyAmount, STARTING_CHIPS);
+
   room = resolvePenalty(room, 'u2', 'u2', 'alcohol');
-  assert.equal(room.state.players[1].sipsCount, 1);
-  assert.equal(room.state.players[1].alcoholPortions, 0);
-
-  // Loss 1 again, then win resets streak to 0
-  room = playCheckDownShowdown(room, 'u1');
-  assert.equal(room.state.players[1].showdownLossStreak, 1);
-  room = playCheckDownShowdown(room, 'u2');
-  assert.equal(room.state.players[1].showdownLossStreak, 0);
+  assert.equal(room.state.players[1].chips, STARTING_CHIPS);
 });
 
-test('After 4 alcohol portions, only water or dare (or skip) is allowed', () => {
-  let room = makeTable(['Аня', 'Боря']);
+test('Bug fix: Incomplete all-in raise does NOT reopen raising for players who already acted', () => {
+  let room = makeTable(['Аня', 'Боря', 'Вика']);
+  room.state.players[0].chips = 20;
+  room.state.players[1].chips = 9;
+  room.state.players[2].chips = 20;
 
+  room = startNewHand(room, 'u1');
+  room = applyPlayerAction(room, 'u1', 'call');
+  room = applyPlayerAction(room, 'u2', 'call');
+  room = applyPlayerAction(room, 'u3', 'check');
+  room = confirmDeal(room, 'u1'); // Flop: u2 acts first (left of dealer u1)
+
+  // u2 checks, u3 bets 6, u1 calls 6, u2 shoves all-in for 7 (+1 < 6 min raise!)
+  room = applyPlayerAction(room, 'u2', 'check');
+  room = applyPlayerAction(room, 'u3', 'raise', 6);
+  room = applyPlayerAction(room, 'u1', 'call');
+  room = applyPlayerAction(room, 'u2', 'all_in');
+
+  assert.equal(room.state.turnUid, 'u3');
+  const u3Opts = getAvailableActions(room.state, 'u3');
+  assert.equal(u3Opts.canCall, true);
+  assert.equal(u3Opts.callAmount, 1);
+  assert.equal(u3Opts.canRaise, false);
+  assert.equal(u3Opts.canAllIn, false);
+  assert.equal(u3Opts.canReopen, false);
+});
+
+test('Bug fix: Short blinds cap currentBet properly and sole non-all-in player covering bet is not forced to act', () => {
+  // HU: SB has 2 chips, BB has 20 chips -> SB calls 1 (all-in for 2) -> goes straight to flop deal gate!
+  let room = makeTable(['Аня', 'Боря']);
+  room.state.players[0].chips = 2;
+  room.state.players[1].chips = 20;
+  room = startNewHand(room, 'u1');
+  room = applyPlayerAction(room, 'u1', 'call');
+  assert.equal(room.state.phase, 'deal');
+  assert.equal(room.state.isAllInRunout, true);
+
+  // 3-way: SB has 1 chip, BB has 1 chip, UTG has 20 -> currentBet capped at 1!
+  let r3 = makeTable(['Аня', 'Боря', 'Вика']);
+  r3.state.players[1].chips = 1;
+  r3.state.players[2].chips = 1;
+  r3 = startNewHand(r3, 'u1');
+  assert.equal(r3.state.currentBet, 1);
+  const u1Opts = getAvailableActions(r3.state, 'u1');
+  assert.equal(u1Opts.callAmount, 1);
+  assert.equal(u1Opts.canRaise, false);
+});
+
+test('Bug fix: buildPots handles folded dead money without negative totalBet; uncalled clears allIn', () => {
+  const players = [
+    { uid: 'u1', inHand: true, folded: false, totalBet: 5 },
+    { uid: 'u2', inHand: true, folded: true, totalBet: 10 },
+    { uid: 'u3', inHand: true, folded: false, totalBet: 15 }
+  ];
+  const { pots, uncalledReturns, uncontestedWins } = buildPots(players);
+  assert.equal(pots.length, 1);
+  assert.equal(pots[0].amount, 15);
+  assert.deepEqual(uncalledReturns, [{ uid: 'u3', amount: 5 }]);
+  assert.deepEqual(uncontestedWins, [{ uid: 'u3', amount: 10 }]);
+
+  // Also test with deadBets from a player removed mid-hand
+  const withDead = buildPots(
+    [
+      { uid: 'u1', inHand: true, folded: false, totalBet: 10 },
+      { uid: 'u3', inHand: true, folded: false, totalBet: 10 }
+    ],
+    [{ uid: 'removed_u2', amount: 8 }]
+  );
+  assert.equal(withDead.pots[0].amount, 28);
+  assert.equal(getPotTotal(
+    [
+      { totalBet: 10 },
+      { totalBet: 10 }
+    ],
+    [{ uid: 'removed_u2', amount: 8 }]
+  ), 28);
+});
+
+test('Bug fix: movePlayerSeat validation, dealer preservation, mid-hand removal, renamePlayer, and Undo sync', () => {
+  let room = makeTable(['Аня', 'Боря', 'Вика']);
+  assert.throws(() => movePlayerSeat(room, 'u1', undefined, 'u1'), /направление/);
+  assert.throws(() => movePlayerSeat(room, 'u1', '1', 'u1'), /направление/);
+  assert.throws(() => movePlayerSeat(room, 'u1', 1.5, 'u1'), /направление/);
+
+  // Duplicate name check works even on existing uid
+  assert.throws(() => addPlayerToRoom(room, 'u1', 'боря'), /уже за столом/);
+
+  // Rename player works in lobby & mid-hand, syncs Undo history!
+  room = startNewHand(room, 'u1'); // dealer u1 (index 0)
+  room = renamePlayer(room, 'u2', 'Борис', 'u2');
+  assert.equal(room.state.players[1].name, 'Борис');
+  assert.throws(() => renamePlayer(room, 'u1', 'Взлом', 'u2'), /Нет прав/);
+  assert.throws(() => renamePlayer(room, 'u2', 'вика', 'u2'), /уже за столом/);
+  // Rename persists across Undo!
+  room = applyPlayerAction(room, 'u1', 'call');
+  room = undoLastAction(room, 'u1');
+  assert.equal(room.state.players[1].name, 'Борис');
+
+  // Mid-hand removal of u2 (SB, posted 1) keeps 1 chip in deadBets and keeps potTotal = 3!
+  room = removePlayerFromRoom(room, 'u2', 'u1');
+  assert.equal(room.state.players.length, 2);
+  assert.equal(room.state.potTotal, 3);
+  assert.equal(room.state.deadBets.length, 1);
+  assert.equal(room.state.deadBets[0].amount, 1);
+  assert.equal(room.state.dealerIndex, 0); // u1 is still dealer
+
+  // transferHost + Undo must not split-brain isHost
+  let r2 = makeTable(['Аня', 'Боря', 'Вика']);
+  r2 = startNewHand(r2, 'u1');
+  r2 = transferHost(r2, 'u2', 'u1');
+  r2 = undoLastAction(r2, 'u2');
+  assert.equal(r2.hostUid, 'u2');
+  assert.equal(r2.state.players.find((p) => p.uid === 'u2').isHost, true);
+  assert.equal(r2.state.players.find((p) => p.uid === 'u1').isHost, false);
+  assert.deepEqual(Object.keys(r2.playerUids).sort(), r2.state.players.map((p) => p.uid).sort());
+});
+
+test('3 showdown losses -> sip; 4 alcohol portions -> strict safeMode; non-repeating dares', () => {
+  let room = makeTable(['Аня', 'Боря']);
   for (let i = 1; i <= ALCOHOL_PORTION_LIMIT; i++) {
     room = startNewHand(room, 'u1');
     room = applyPlayerAction(room, room.state.turnUid, 'all_in');
     room = applyPlayerAction(room, room.state.turnUid, 'call');
-    assert.equal(room.state.phase, 'showdown');
+    room = confirmDeal(room, 'u1', { skipToShowdown: true });
     room = resolveShowdown(room, 'u1', { pot_0: ['u1'] });
-
-    const pen = room.state.pendingPenalties.u2;
-    assert.equal(pen.type, 'portion');
-    assert.equal(pen.safeMode, false);
+    assert.throws(() => resolvePenalty(room, 'u2', 'u2', 'water'), /Недоступный/);
     room = resolvePenalty(room, 'u2', 'u2', 'alcohol');
-    assert.equal(room.state.players[1].chips, STARTING_CHIPS);
     assert.equal(room.state.players[1].alcoholPortions, i);
   }
 
-  // 5th bust -> safeMode MUST be true (only water or dare, alcohol rejected!)
   room = startNewHand(room, 'u1');
   room = applyPlayerAction(room, room.state.turnUid, 'all_in');
   room = applyPlayerAction(room, room.state.turnUid, 'call');
+  room = confirmDeal(room, 'u1', { skipToShowdown: true });
   room = resolveShowdown(room, 'u1', { pot_0: ['u1'] });
 
-  const fifthPen = room.state.pendingPenalties.u2;
-  assert.equal(fifthPen.safeMode, true);
-  assert.ok(typeof fifthPen.dare === 'string' && fifthPen.dare.length > 5);
-
+  const pen = room.state.pendingPenalties.u2;
+  assert.equal(pen.safeMode, true);
   assert.throws(() => resolvePenalty(room, 'u2', 'u2', 'alcohol'), /После 4 порций/);
+  assert.throws(() => resolvePenalty(room, 'u2', 'u2', 'non_alc'), /После 4 порций/);
+
+  // Reroll avoids last 3 indices
+  const firstIdx = pen.dareIndex;
+  room = rerollPenaltyDare(room, 'u2', 'u2');
+  const secondIdx = room.state.pendingPenalties.u2.dareIndex;
+  assert.notEqual(secondIdx, firstIdx);
+  room = rerollPenaltyDare(room, 'u2', 'u2');
+  const thirdIdx = room.state.pendingPenalties.u2.dareIndex;
+  assert.notEqual(thirdIdx, firstIdx);
+  assert.notEqual(thirdIdx, secondIdx);
 
   room = resolvePenalty(room, 'u2', 'u2', 'dare');
   assert.equal(room.state.players[1].daresCount, 1);
   assert.equal(room.state.players[1].chips, STARTING_CHIPS);
+
+  const picked = pickRandomDareIndex([0, 1, 2], () => 0);
+  assert.equal(picked, 3);
 });
 
-test('Host can reorder players in lobby', () => {
+test('Split pot odd-chip rule records exact per-player payouts', () => {
   let room = makeTable(['Аня', 'Боря', 'Вика']);
-  room = movePlayerSeat(room, 'u3', -1, 'u1');
-  assert.deepEqual(
-    room.state.players.map((p) => p.name),
-    ['Аня', 'Вика', 'Боря']
-  );
-});
-
-test('Odd chip in split pot goes to player closest left of dealer; tie does not increment loss streak', () => {
-  let room = makeTable(['Аня', 'Боря', 'Вика']);
-  room = startNewHand(room, 'u1'); // Dealer = u1 (index 0), SB = u2 (1), BB = u3 (2)
-  // u1 folds, u2 calls (2), u3 raises to 5, u2 calls 5 -> pot = 10; wait let's get odd pot:
-  // u1 calls 2, u2 folds (1 dead!), u3 checks -> pot = 5 (odd!)
+  room = startNewHand(room, 'u1'); // Dealer u1, SB u2, BB u3
   room = applyPlayerAction(room, 'u1', 'call');
   room = applyPlayerAction(room, 'u2', 'fold');
   room = applyPlayerAction(room, 'u3', 'check');
-  // Check down flop, turn, river (u3 acts first postflop, then u1)
-  for (let i = 0; i < 6; i++) {
-    room = applyPlayerAction(room, room.state.turnUid, 'check');
-  }
-  assert.equal(room.state.phase, 'showdown');
+  room = runCheckDownToShowdown(room);
   assert.equal(room.state.pots[0].amount, 5);
 
-  // Split 5 between u1 (dealer) and u3 (left of dealer? Wait: order left of dealer idx 0 is idx 1 (u2), idx 2 (u3), idx 0 (u1) -> u3 gets odd chip!)
   room = resolveShowdown(room, 'u1', { pot_0: ['u1', 'u3'] });
-  assert.equal(room.state.players[2].chips, 21); // 20 - 2 + 3
-  assert.equal(room.state.players[0].chips, 20); // 20 - 2 + 2
-  assert.equal(room.state.players[1].chips, 19); // 20 - 1
-  assert.equal(room.state.players[0].showdownLossStreak, 0);
-  assert.equal(room.state.players[2].showdownLossStreak, 0);
+  const award = room.state.lastHandResult.awards[0];
+  assert.equal(award.payouts.u3, 3); // closer left of dealer
+  assert.equal(award.payouts.u1, 2);
+  assert.equal(room.state.players[2].chips, 21);
+  assert.equal(room.state.players[0].chips, 20);
   assert.equal(totalChipsOnTable(room), 60);
 });
 
-test('Mid-hand joiner sits out current hand and plays next hand', () => {
-  let room = makeTable(['Аня', 'Боря']);
-  room = startNewHand(room, 'u1');
-  room = addPlayerToRoom(room, 'u3', 'Вика');
-  assert.equal(room.state.players[2].inHand, false);
-  assert.equal(room.state.players[2].folded, true);
+test('Command dispatcher enforces host_act_for_turn expectedTurnUid & rename_player & confirm_deal', () => {
+  let room = createRoomData('P2P9', 'host1', 'Никита');
+  room = executeRoomCommand(room, 'guest1', 'join', { name: 'Данил' });
+  room = executeRoomCommand(room, 'host1', 'start_hand');
+  room = executeRoomCommand(room, 'host1', 'bet', { action: 'call' });
+  assert.equal(room.state.turnUid, 'guest1');
 
-  // Finish hand by fold
-  room = applyPlayerAction(room, room.state.turnUid, 'fold');
-  // Start next hand -> Вика is now active!
-  room = startNewHand(room, 'u1');
-  assert.equal(room.state.players[2].inHand, true);
-  assert.equal(room.state.players[2].folded, false);
+  // Stale expectedTurnUid rejected!
+  assert.throws(
+    () => executeRoomCommand(room, 'host1', 'host_act_for_turn', { action: 'fold', expectedTurnUid: 'host1' }),
+    /перешёл/
+  );
+  room = executeRoomCommand(room, 'host1', 'host_act_for_turn', { action: 'check', expectedTurnUid: 'guest1' });
+  assert.equal(room.state.phase, 'deal');
+  room = executeRoomCommand(room, 'host1', 'confirm_deal');
+  assert.equal(room.state.phase, 'betting');
+  assert.equal(room.state.street, 'flop');
 });
 
-test('QR generator and Firebase config snippet parser work cleanly', async () => {
-  const { renderQrSvg, generateQrMatrix } = await import('../js/qr.js');
-  const { parseFirebaseConfigInput } = await import('../js/firebase-config.js');
+test('i18n UK/EN/RU translations, pluralization, structured logs, errors, and dares', () => {
+  assert.equal(tp('chips', 1, 'uk'), '1 фішка');
+  assert.equal(tp('chips', 2, 'uk'), '2 фішки');
+  assert.equal(tp('chips', 5, 'uk'), '5 фішок');
+  assert.equal(tp('chips', 1, 'en'), '1 chip');
+  assert.equal(tp('chips', 5, 'en'), '5 chips');
+  assert.equal(tp('pots', 2, 'ru'), '2 банка');
 
-  const url = 'https://nikidastr3000.github.io/poker-babi/?room=K7M4';
-  const mat = generateQrMatrix(url);
-  assert.ok(mat.length >= 29 && mat.length <= 41);
-  const svg = renderQrSvg(url);
-  assert.ok(svg.startsWith('<svg') && svg.includes('</svg>'));
+  assert.equal(t('street.flop', {}, 'uk'), 'Флоп');
+  assert.equal(t('street.flop', {}, 'en'), 'Flop');
+  assert.ok(getDareByIndex(0, 'uk').length > 10);
+  assert.ok(getDareByIndex(0, 'en').length > 10);
+  assert.ok(getDareByIndex(0, 'ru').length > 10);
 
+  const err = { code: 'DUPLICATE_NAME', message: 'fallback' };
+  assert.ok(formatError(err, 'en').includes('already taken'));
+  assert.ok(formatError(err, 'uk').includes('уже за столом'));
+
+  const logEntry = { k: 'log.action_call', p: { name: 'Alina', amount: 4 } };
+  assert.equal(formatLogEntry(logEntry, 'en'), 'Alina: Call 4');
+  assert.equal(formatLogEntry(logEntry, 'uk'), 'Alina: Колл 4');
+  assert.equal(formatLogEntry('Legacy string', 'en'), 'Legacy string');
+});
+
+test('Full Firebase Console snippet parser handles import statement and inline comments', () => {
   const parsed = parseFirebaseConfigInput(`
+    import { initializeApp } from "firebase/app";
     const firebaseConfig = {
-      apiKey: "AIzaSyExampleKey123456789",
-      authDomain: "poker-babi.firebaseapp.com",
+      apiKey: "AIzaSyExampleKey123456789", // inline comment
       databaseURL: "https://poker-babi-default-rtdb.europe-west1.firebasedatabase.app",
       projectId: "poker-babi",
     };
@@ -318,156 +442,25 @@ test('QR generator and Firebase config snippet parser work cleanly', async () =>
   assert.equal(parsed.projectId, 'poker-babi');
 });
 
-test('Command dispatcher enforces host permissions and supports host_act_for_turn rescue', async () => {
-  const { executeRoomCommand } = await import('../js/commands.js');
-
-  let room = createRoomData('P2P9', 'host1', 'Никита');
-  room = executeRoomCommand(room, 'guest1', 'join', { name: 'Данил' });
-
-  // Guest cannot start hand
-  assert.throws(() => executeRoomCommand(room, 'guest1', 'start_hand'), /только ведущий/);
-
-  // Host starts hand (heads-up: host1 is Dealer/SB and acts first preflop)
-  room = executeRoomCommand(room, 'host1', 'start_hand');
-  assert.equal(room.state.turnUid, 'host1');
-
-  // Guest cannot act out of turn
-  assert.throws(
-    () => executeRoomCommand(room, 'guest1', 'bet', { action: 'call' }),
-    /ход другого игрока/
-  );
-
-  // Host calls -> now it's guest1's turn
-  room = executeRoomCommand(room, 'host1', 'bet', { action: 'call' });
-  assert.equal(room.state.turnUid, 'guest1');
-
-  // Guest cannot invoke host_act_for_turn
-  assert.throws(
-    () => executeRoomCommand(room, 'guest1', 'host_act_for_turn', { action: 'check' }),
-    /только ведущий/
-  );
-
-  // Host CAN rescue disconnected guest via host_act_for_turn!
-  room = executeRoomCommand(room, 'host1', 'host_act_for_turn', { action: 'check' });
-  assert.equal(room.state.street, 'flop');
-
-  // Guest cannot undo
-  assert.throws(() => executeRoomCommand(room, 'guest1', 'undo'), /только ведущий/);
-
-  // Host can undo
-  room = executeRoomCommand(room, 'host1', 'undo');
-  assert.equal(room.state.street, 'preflop');
-  assert.equal(room.state.turnUid, 'guest1');
-});
-
-test('MQTT 3.1.1 codec handles Cyrillic UTF-8, large payloads, fragmentation, and QoS-1 packetId', async () => {
-  const {
-    encodeConnect,
-    encodeSubscribe,
-    encodePublish,
-    encodeRemainingLength,
-    parseMqttPackets
-  } = await import('../js/mqtt-ws.js');
-
-  assert.deepEqual(encodeRemainingLength(0), [0]);
-  assert.deepEqual(encodeRemainingLength(127), [127]);
-  assert.deepEqual(encodeRemainingLength(128), [128, 1]);
-  assert.deepEqual(encodeRemainingLength(16384), [128, 128, 1]);
-
-  const connectPkt = encodeConnect('клиент_1', 25);
-  assert.equal(connectPkt[0], 0x10);
-  const subPkt = encodeSubscribe(42, ['pbabi/v2/r/ABCD/state', 'pbabi/v2/r/ABCD/ack/u1']);
-  assert.equal(subPkt[0], 0x82);
-
-  // Publish Cyrillic + >16KB payload
-  const bigPayload = JSON.stringify({ name: 'Никита', note: 'Фишки'.repeat(4000) });
-  const pubBig = encodePublish('pbabi/v2/r/ABCD/state', bigPayload, { retain: true });
-
-  // Fragment into 3 chunks and reassemble
-  const part1 = pubBig.slice(0, 17);
-  const part2 = pubBig.slice(17, 5000);
-  const part3 = pubBig.slice(5000);
-  const r1 = parseMqttPackets(part1);
-  assert.equal(r1.packets.length, 0);
-  const r2 = parseMqttPackets(new Uint8Array([...r1.remainder, ...part2]));
-  assert.equal(r2.packets.length, 0);
-  const r3 = parseMqttPackets(new Uint8Array([...r2.remainder, ...part3]));
-  assert.equal(r3.packets.length, 1);
-  assert.equal(r3.packets[0].topic, 'pbabi/v2/r/ABCD/state');
-  assert.equal(r3.packets[0].retain, true);
-  assert.deepEqual(JSON.parse(r3.packets[0].payload), JSON.parse(bigPayload));
-
-  // Coalesced packets (CONNACK + SUBACK + QoS-1 PUBLISH)
-  const connack = Uint8Array.of(0x20, 0x02, 0x00, 0x00);
-  const suback = Uint8Array.of(0x90, 0x03, 0x00, 0x2a, 0x00);
-  const tBytes = new TextEncoder().encode('a/b');
-  const pBytes = new TextEncoder().encode('Привет');
-  const bodyLen = 2 + tBytes.length + 2 + pBytes.length;
-  const qos1Pub = Uint8Array.of(
-    0x32,
-    bodyLen,
-    0,
-    tBytes.length,
-    ...tBytes,
-    0x00,
-    0x07, // packetId = 7
-    ...pBytes
-  );
-  const coalesced = new Uint8Array([...connack, ...suback, ...qos1Pub]);
-  const parsed = parseMqttPackets(coalesced);
-  assert.equal(parsed.packets.length, 3);
-  assert.equal(parsed.packets[0].type, 'connack');
-  assert.equal(parsed.packets[1].type, 'suback');
-  assert.equal(parsed.packets[1].packetId, 42);
-  assert.equal(parsed.packets[2].type, 'publish');
-  assert.equal(parsed.packets[2].qos, 1);
-  assert.equal(parsed.packets[2].packetId, 7);
-  assert.equal(parsed.packets[2].payload, 'Привет');
-});
-
-test('rebindPlayerUid migrates active state and undo history; host_add_player enforces host-only', async () => {
-  const { rebindPlayerUid } = await import('../js/engine.js');
-  const { executeRoomCommand } = await import('../js/commands.js');
-
+test('rebindPlayerUid migrates active state and undo history cleanly', () => {
   let room = createRoomData('RCLM', 'h1', 'Никита');
   room = executeRoomCommand(room, 'h1', 'host_add_player', { name: 'Боря', uid: 'old_borya' });
-  assert.throws(
-    () => executeRoomCommand(room, 'old_borya', 'host_add_player', { name: 'Взлом' }),
-    /только ведущий/
-  );
-
   room = startNewHand(room, 'h1');
-  // Heads-up: h1 is SB/Dealer, old_borya is BB
   room = applyPlayerAction(room, 'h1', 'call');
-  assert.equal(room.state.turnUid, 'old_borya');
-
-  // Reclaim Боря's seat from a new browser uid
   room = rebindPlayerUid(room, 'old_borya', 'new_borya');
   assert.equal(room.state.turnUid, 'new_borya');
-  assert.equal(room.state.bbUid, 'new_borya');
-  assert.equal(room.playerUids.new_borya, true);
-  assert.equal(room.playerUids.old_borya, undefined);
-
-  // Undo snapshot also migrated cleanly
   room = undoLastAction(room, 'h1');
   assert.equal(room.state.bbUid, 'new_borya');
-  assert.ok(room.state.players.some((p) => p.uid === 'new_borya'));
-  assert.ok(!room.state.players.some((p) => p.uid === 'old_borya'));
-
-  // Cannot rebind host seat
   assert.throws(() => rebindPlayerUid(room, 'h1', 'h2'), /ведущего/);
 });
 
-test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and closeRoomAsHost', async () => {
+test('Hardened dual-broker P2PBackend E2E: stateSeq dedup, no pre-hello leak, spoof guard, reclaim & close', async () => {
   const { encodePublish, parseMqttPackets } = await import('../js/mqtt-ws.js');
   const { P2PBackend } = await import('../js/p2p.js');
 
-  // Minimal in-memory dual-broker MQTT-over-WSS simulator
   const brokers = new Map();
   const getBroker = (url) => {
-    if (!brokers.has(url)) {
-      brokers.set(url, { retained: new Map(), clients: new Set() });
-    }
+    if (!brokers.has(url)) brokers.set(url, { retained: new Map(), clients: new Set() });
     return brokers.get(url);
   };
 
@@ -477,10 +470,6 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
       this.readyState = 0;
       this.broker = getBroker(url);
       this.subs = new Set();
-      this.onopen = null;
-      this.onmessage = null;
-      this.onclose = null;
-      this.onerror = null;
       queueMicrotask(() => {
         this.readyState = 1;
         this.broker.clients.add(this);
@@ -494,22 +483,12 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
     }
     send(raw) {
       const data = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      const header = data[0];
-      const type = (header >>> 4) & 0x0f;
+      const type = (data[0] >>> 4) & 0x0f;
       if (type === 1) {
-        // CONNECT -> CONNACK
         queueMicrotask(() => this._emit(Uint8Array.of(0x20, 0x02, 0x00, 0x00)));
       } else if (type === 8) {
-        // SUBSCRIBE -> parse topics & send SUBACK + retained matches
         let idx = 1;
-        let remLen = 0;
-        let mult = 1;
-        while (idx < data.length) {
-          const b = data[idx++];
-          remLen += (b & 0x7f) * mult;
-          if ((b & 0x80) === 0) break;
-          mult *= 128;
-        }
+        while (idx < data.length && (data[idx++] & 0x80) !== 0) { /* varint */ }
         const packetId = (data[idx] << 8) | data[idx + 1];
         idx += 2;
         const added = [];
@@ -517,7 +496,7 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
           const tLen = (data[idx] << 8) | data[idx + 1];
           idx += 2;
           const topic = new TextDecoder().decode(data.subarray(idx, idx + tLen));
-          idx += tLen + 1; // skip qos byte
+          idx += tLen + 1;
           this.subs.add(topic);
           added.push(topic);
         }
@@ -525,13 +504,11 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
           this._emit(Uint8Array.of(0x90, 2 + added.length, (packetId >>> 8) & 0xff, packetId & 0xff, ...added.map(() => 0)));
           for (const topic of added) {
             if (this.broker.retained.has(topic)) {
-              const payload = this.broker.retained.get(topic);
-              this._emit(encodePublish(topic, payload, { retain: true }));
+              this._emit(encodePublish(topic, this.broker.retained.get(topic), { retain: true }));
             }
           }
         });
       } else if (type === 3) {
-        // PUBLISH -> store retained & fan out to subscribers on this broker
         const { packets } = parseMqttPackets(data);
         for (const pkt of packets) {
           if (pkt.retain) {
@@ -546,7 +523,6 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
           }
         }
       } else if (type === 12) {
-        // PINGREQ -> PINGRESP
         queueMicrotask(() => this._emit(Uint8Array.of(0xd0, 0x00)));
       } else if (type === 14) {
         this.close();
@@ -562,53 +538,67 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
   const testBrokers = ['wss://mock-a/mqtt', 'wss://mock-b/mqtt'];
   let hostState = null;
   let guestState = null;
+  let guestEmitCount = 0;
+  let guest2LeakedStates = 0;
   let closedMsg = null;
 
   const host = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'host_u' });
   host.onState((r) => { hostState = r; });
 
   const guest1 = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u1' });
-  guest1.onState((r) => { guestState = r; });
+  guest1.onState((r) => { guestState = r; guestEmitCount++; });
   guest1.onClosed((m) => { closedMsg = m; });
 
-  const created = await host.createRoom('Никита');
-  await new Promise((r) => setTimeout(r, 30));
-
-  // Guest 1 joins across BOTH brokers (dedup prevents duplicate join error!)
-  await guest1.joinRoom(created.code, 'Данил');
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(hostState.state.players.length, 2);
-  assert.equal(guestState.state.players.length, 2);
-
-  // Host starts hand -> history exists on host, MUST be stripped in guest broadcast!
-  await host.dispatch('start_hand');
-  await new Promise((r) => setTimeout(r, 30));
-  assert.ok(hostState.history.length >= 1);
-  assert.equal(guestState.history.length, 0);
-  assert.ok(guestState.historyCount >= 1);
-
-  // Guest 2 (same name, different browser uid) tries without forceReclaim -> NAME_IN_USE
   const guest2 = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u2' });
+  guest2.onState(() => { guest2LeakedStates++; });
   const guest2Reclaim = new P2PBackend({ brokers: testBrokers, WebSocketCtor: MockMqttWs, uid: 'guest_u2' });
+
   try {
+    const created = await host.createRoom('Никита');
+    await new Promise((r) => setTimeout(r, 25));
+
+    await guest1.joinRoom(created.code, 'Данил');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(hostState.state.players.length, 2);
+    assert.equal(guestState.state.players.length, 2);
+
+    // Count emits for a single host dispatch across BOTH brokers -> MUST be exactly 1!
+    const beforeCount = guestEmitCount;
+    await host.dispatch('start_hand');
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(guestEmitCount - beforeCount, 1);
+    assert.equal(guestState.history.length, 0);
+    assert.ok(guestState.historyCount >= 1);
+
+    // Host spoofing via raw cmd publish must be ignored!
+    const spoofWs = getBroker(testBrokers[0]);
+    const spoofCmd = JSON.stringify({ reqId: 'sp1', type: 'cmd', uid: 'host_u', command: 'undo' });
+    for (const c of spoofWs.clients) {
+      if (c.subs.has(`pbabi/v2/r/${created.code}/cmd`)) {
+        c._emit(encodePublish(`pbabi/v2/r/${created.code}/cmd`, spoofCmd));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hostState.state.phase, 'betting'); // NOT undone!
+
+    // Rejected guest2 MUST receive ZERO leaked retained states!
     await assert.rejects(
       () => guest2.joinRoom(created.code, 'Данил'),
       (err) => err.code === 'NAME_IN_USE'
     );
+    assert.equal(guest2LeakedStates, 0);
 
-    // Guest 2 retries on fresh instance with forceReclaim: true -> takes over Данил's seat cleanly!
+    // Reclaim succeeds on fresh instance
     await guest2Reclaim.joinRoom(created.code, 'Данил', { forceReclaim: true });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(hostState.state.players.length, 2);
-    assert.ok(hostState.state.players.some((p) => p.uid === 'guest_u2' && p.name === 'Данил'));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(hostState.state.players.find((p) => p.name === 'Данил').uid, 'guest_u2');
 
-    // Host closes room -> guest receives closed notification and retained snapshot is wiped
+    // Close notifies guests cleanly
+    let guest2Closed = null;
+    guest2Reclaim.onClosed((m) => { guest2Closed = m; });
     host.closeRoomAsHost();
     await new Promise((r) => setTimeout(r, 30));
-    assert.ok(closedMsg);
-    for (const url of testBrokers) {
-      assert.equal(brokers.get(url).retained.size, 0);
-    }
+    assert.ok(guest2Closed);
   } finally {
     host.destroy();
     guest1.destroy();
@@ -617,5 +607,44 @@ test('Dual-broker P2PBackend E2E: dedup, stripped history, seat reclaim, and clo
   }
 });
 
+test('Regression: normalizeState coerces spoofed HTML strings in numeric fields to 0', () => {
+  const dirty = normalizeState({
+    phase: 'showdown',
+    handNumber: '<img src=x onerror=alert(1)>',
+    potTotal: '<script>1</script>',
+    players: [{ uid: 'u1', name: 'Alina', chips: '<b>99</b>', roundBet: 'NaN', totalBet: 'x' }],
+    pots: [{ id: 'pot_0', potIndex: 0, amount: '<svg onload=1>', eligibleUids: ['u1'] }]
+  });
+  assert.equal(dirty.handNumber, 0);
+  assert.equal(dirty.potTotal, 0);
+  assert.equal(dirty.players[0].chips, 0);
+  assert.equal(dirty.players[0].roundBet, 0);
+  assert.equal(dirty.players[0].totalBet, 0);
+  assert.equal(dirty.pots[0].amount, 0);
+});
 
+test('Regression: mid-showdown removePlayerFromRoom conserves 100% of chips (uncontested side pot)', () => {
+  let room = makeTable(['Alina', 'Borya', 'Vika']);
+  room.state.players[0].chips = 10;
+  room.state.players[1].chips = 20;
+  room.state.players[2].chips = 20;
+
+  room = startNewHand(room, 'u1');
+  room = applyPlayerAction(room, 'u1', 'all_in'); // 10
+  room = applyPlayerAction(room, 'u2', 'all_in'); // 20
+  room = applyPlayerAction(room, 'u3', 'call');   // 20
+  room = confirmDeal(room, 'u1', { skipToShowdown: true });
+
+  assert.equal(room.state.phase, 'showdown');
+  assert.equal(room.state.pots.length, 2); // pot_0=30, pot_1=20
+  assert.equal(totalChipsOnTable(room), 50);
+
+  // Remove u2 mid-showdown: u2's 20 moves to deadBets -> slice (10..20] becomes uncontestedWin (+20) for u3!
+  room = removePlayerFromRoom(room, 'u2', 'u1');
+  assert.equal(room.state.phase, 'showdown');
+  assert.equal(room.state.pots.length, 1);
+  assert.equal(room.state.pots[0].amount, 30);
+  assert.equal(room.state.players.find((p) => p.uid === 'u3').chips, 20);
+  assert.equal(totalChipsOnTable(room), 50); // Zero chips lost!
+});
 

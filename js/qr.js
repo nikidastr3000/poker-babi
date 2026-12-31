@@ -1,3 +1,5 @@
+import { makeError } from './i18n.js';
+
 /**
  * Minimal zero-dependency QR Code SVG generator (ISO/IEC 18004, Byte mode, ECC Level L, Versions 1..6).
  * Handles UTF-8 strings up to 134 bytes cleanly — ideal for invite URLs with room codes.
@@ -73,7 +75,7 @@ function chooseVersion(byteLen) {
     // Byte mode overhead: 4 bits mode + 8 bits length = 12 bits; +4 terminator = 16 bits = 2 bytes
     if (byteLen + 2 <= dataCodewords) return v;
   }
-  throw new Error('URL слишком длинный для QR-кода');
+  throw makeError('QR_TOO_LONG', 'URL слишком длинный для QR-кода');
 }
 
 function buildCodewords(bytes, version) {
@@ -270,7 +272,7 @@ export function generateQrMatrix(text) {
   return modules;
 }
 
-export function renderQrSvg(text, quietZone = 4) {
+export function renderQrSvg(text, quietZone = 4, { bg = '#fffafc', fg = '#3b1d2e', ariaLabel = 'QR code' } = {}) {
   const modules = generateQrMatrix(text);
   const n = modules.length;
   const dim = n + quietZone * 2;
@@ -282,5 +284,13 @@ export function renderQrSvg(text, quietZone = 4) {
       }
     }
   }
-  return `<svg viewBox="0 0 ${dim} ${dim}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="QR-код для входа в комнату"><rect width="${dim}" height="${dim}" fill="#f5f1e6" rx="3"/><path d="${path}" fill="#0c261d"/></svg>`;
+  const safeBg = /^#[0-9a-fA-F]{3,6}$/.test(bg) ? bg : '#fffafc';
+  const safeFg = /^#[0-9a-fA-F]{3,6}$/.test(fg) ? fg : '#3b1d2e';
+  const safeLabel = String(ariaLabel)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+  return `<svg viewBox="0 0 ${dim} ${dim}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${safeLabel}"><rect width="${dim}" height="${dim}" fill="${safeBg}" rx="3"/><path d="${path}" fill="${safeFg}"/></svg>`;
 }
